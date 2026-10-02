@@ -41,6 +41,23 @@
         }
       },
       {
+        "name": "radio",
+        "label": "Radio",
+        "type": "query",
+        "datasource": {
+          "type": "influxdb",
+          "uid": "${datasource}"
+        },
+        "query": "SHOW TAG VALUES FROM \"openhop_packet\" WITH KEY = \"rx_radio_id\" WHERE \"repeater\" =~ /^$repeater$/",
+        "refresh": 2,
+        "multi": true,
+        "includeAll": true,
+        "current": {
+          "text": "All",
+          "value": "$__all"
+        }
+      },
+      {
         "name": "log_level",
         "label": "Log level",
         "type": "custom",
@@ -650,7 +667,7 @@
     },
     {
       "type": "table",
-      "title": "Radio",
+      "title": "Radio stack",
       "id": 16,
       "datasource": {
         "type": "influxdb",
@@ -668,7 +685,7 @@
             "type": "influxdb",
             "uid": "${datasource}"
           },
-          "query": "SELECT last(\"value\") FROM \"openhop_repeater_radio_info\" WHERE \"repeater\" =~ /^$repeater$/ AND $timeFilter GROUP BY \"default_radio\", \"type\", \"mode\", \"tx_mode\", \"status\"",
+          "query": "SELECT last(\"value\") FROM \"openhop_repeater_radio_info\" WHERE \"repeater\" =~ /^$repeater$/ AND $timeFilter GROUP BY \"mode\", \"tx_mode\", \"default_radio\", \"status\"",
           "rawQuery": true,
           "refId": "A",
           "resultFormat": "table"
@@ -735,22 +752,218 @@
       ]
     },
     {
-      "type": "row",
-      "title": "Traffic",
+      "type": "table",
+      "title": "Radios",
       "id": 18,
+      "datasource": {
+        "type": "influxdb",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "h": 5,
+        "w": 24,
+        "x": 0,
+        "y": 15
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "influxdb",
+            "uid": "${datasource}"
+          },
+          "query": "SELECT last(\"frequency_hz\") / 1000000 AS \"frequency (MHz)\", last(\"bandwidth_hz\") / 1000 AS \"bandwidth (kHz)\", last(\"spreading_factor\") AS \"SF\", last(\"coding_rate\") AS \"CR\", last(\"tx_power_dbm\") AS \"TX power (dBm)\" FROM \"openhop_radio\" WHERE \"repeater\" =~ /^$repeater$/ AND $timeFilter GROUP BY \"radio_id\", \"radio_type\", \"default\"",
+          "rawQuery": true,
+          "refId": "A",
+          "resultFormat": "table"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {},
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "frequency (MHz)"
+            },
+            "properties": [
+              {
+                "id": "decimals",
+                "value": 3
+              }
+            ]
+          }
+        ]
+      },
+      "options": {},
+      "transformations": [
+        {
+          "id": "organize",
+          "options": {
+            "excludeByName": {
+              "Time": true
+            }
+          }
+        },
+        {
+          "id": "sortBy",
+          "options": {
+            "sort": [
+              {
+                "field": "radio_id"
+              }
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "type": "row",
+      "title": "Per radio",
+      "id": 19,
       "collapsed": false,
       "gridPos": {
         "h": 1,
         "w": 24,
         "x": 0,
-        "y": 15
+        "y": 20
       },
       "panels": []
     },
     {
+      "type": "table",
+      "title": "Radio summary",
+      "id": 20,
+      "datasource": {
+        "type": "influxdb",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "h": 6,
+        "w": 12,
+        "x": 0,
+        "y": 21
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "influxdb",
+            "uid": "${datasource}"
+          },
+          "query": "SELECT count(\"rssi\") AS \"received\", mean(\"rssi\") AS \"mean RSSI (dBm)\", mean(\"snr\") AS \"mean SNR (dB)\" FROM \"openhop_packet\" WHERE \"repeater\" =~ /^$repeater$/ AND \"rx_radio_id\" =~ /^$radio$/ AND $timeFilter GROUP BY \"rx_radio_id\"",
+          "rawQuery": true,
+          "refId": "A",
+          "resultFormat": "table"
+        },
+        {
+          "datasource": {
+            "type": "influxdb",
+            "uid": "${datasource}"
+          },
+          "query": "SELECT count(\"rssi\") AS \"dropped\" FROM \"openhop_packet\" WHERE \"repeater\" =~ /^$repeater$/ AND \"rx_radio_id\" =~ /^$radio$/ AND \"dropped\" = 'true' AND $timeFilter GROUP BY \"rx_radio_id\"",
+          "rawQuery": true,
+          "refId": "B",
+          "resultFormat": "table"
+        },
+        {
+          "datasource": {
+            "type": "influxdb",
+            "uid": "${datasource}"
+          },
+          "query": "SELECT count(\"rssi\") AS \"duplicates\" FROM \"openhop_packet\" WHERE \"repeater\" =~ /^$repeater$/ AND \"rx_radio_id\" =~ /^$radio$/ AND \"is_duplicate\" = 'true' AND $timeFilter GROUP BY \"rx_radio_id\"",
+          "rawQuery": true,
+          "refId": "C",
+          "resultFormat": "table"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "decimals": 1
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": "received|dropped|duplicates"
+            },
+            "properties": [
+              {
+                "id": "decimals",
+                "value": 0
+              }
+            ]
+          }
+        ]
+      },
+      "options": {},
+      "transformations": [
+        {
+          "id": "merge",
+          "options": {}
+        },
+        {
+          "id": "organize",
+          "options": {
+            "excludeByName": {
+              "Time": true
+            },
+            "renameByName": {
+              "rx_radio_id": "radio"
+            }
+          }
+        }
+      ]
+    },
+    {
+      "type": "table",
+      "title": "Packet types by radio",
+      "id": 21,
+      "datasource": {
+        "type": "influxdb",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "h": 6,
+        "w": 12,
+        "x": 12,
+        "y": 21
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "influxdb",
+            "uid": "${datasource}"
+          },
+          "query": "SELECT count(\"rssi\") FROM \"openhop_packet\" WHERE \"repeater\" =~ /^$repeater$/ AND \"rx_radio_id\" =~ /^$radio$/ AND $timeFilter GROUP BY \"rx_radio_id\", \"type_name\"",
+          "rawQuery": true,
+          "refId": "A",
+          "resultFormat": "table"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {},
+        "overrides": []
+      },
+      "options": {},
+      "transformations": [
+        {
+          "id": "merge",
+          "options": {}
+        },
+        {
+          "id": "groupingToMatrix",
+          "options": {
+            "columnField": "rx_radio_id",
+            "rowField": "type_name",
+            "valueField": "count",
+            "emptyValue": "zero"
+          }
+        }
+      ]
+    },
+    {
       "type": "timeseries",
-      "title": "Packet rate (per minute)",
-      "id": 19,
+      "title": "Received by radio",
+      "id": 22,
       "datasource": {
         "type": "influxdb",
         "uid": "${datasource}"
@@ -759,7 +972,213 @@
         "h": 8,
         "w": 12,
         "x": 0,
-        "y": 16
+        "y": 27
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "influxdb",
+            "uid": "${datasource}"
+          },
+          "query": "SELECT count(\"rssi\") FROM \"openhop_packet\" WHERE \"repeater\" =~ /^$repeater$/ AND \"rx_radio_id\" =~ /^$radio$/ AND $timeFilter GROUP BY time($__interval), \"rx_radio_id\" fill(0)",
+          "rawQuery": true,
+          "refId": "A",
+          "resultFormat": "time_series",
+          "alias": "$tag_rx_radio_id"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "custom": {
+            "drawStyle": "bars",
+            "fillOpacity": 80,
+            "stacking": {
+              "mode": "normal"
+            }
+          }
+        },
+        "overrides": []
+      },
+      "options": {}
+    },
+    {
+      "type": "timeseries",
+      "title": "Transmitted by radio",
+      "id": 23,
+      "datasource": {
+        "type": "influxdb",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 27
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "influxdb",
+            "uid": "${datasource}"
+          },
+          "query": "SELECT count(\"rssi\") FROM \"openhop_packet\" WHERE \"repeater\" =~ /^$repeater$/ AND \"tx_radio_id\" =~ /^$radio$/ AND \"transmitted\" = 'true' AND $timeFilter GROUP BY time($__interval), \"tx_radio_id\" fill(0)",
+          "rawQuery": true,
+          "refId": "A",
+          "resultFormat": "time_series",
+          "alias": "$tag_tx_radio_id"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "custom": {
+            "drawStyle": "bars",
+            "fillOpacity": 80,
+            "stacking": {
+              "mode": "normal"
+            }
+          }
+        },
+        "overrides": []
+      },
+      "options": {}
+    },
+    {
+      "type": "timeseries",
+      "title": "RSSI by radio",
+      "id": 24,
+      "datasource": {
+        "type": "influxdb",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 8,
+        "x": 0,
+        "y": 35
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "influxdb",
+            "uid": "${datasource}"
+          },
+          "query": "SELECT mean(\"rssi\") FROM \"openhop_packet\" WHERE \"repeater\" =~ /^$repeater$/ AND \"rx_radio_id\" =~ /^$radio$/ AND $timeFilter GROUP BY time($__interval), \"rx_radio_id\" fill(none)",
+          "rawQuery": true,
+          "refId": "A",
+          "resultFormat": "time_series",
+          "alias": "$tag_rx_radio_id"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "dBm"
+        },
+        "overrides": []
+      },
+      "options": {}
+    },
+    {
+      "type": "timeseries",
+      "title": "SNR by radio",
+      "id": 25,
+      "datasource": {
+        "type": "influxdb",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 8,
+        "x": 8,
+        "y": 35
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "influxdb",
+            "uid": "${datasource}"
+          },
+          "query": "SELECT mean(\"snr\") FROM \"openhop_packet\" WHERE \"repeater\" =~ /^$repeater$/ AND \"rx_radio_id\" =~ /^$radio$/ AND $timeFilter GROUP BY time($__interval), \"rx_radio_id\" fill(none)",
+          "rawQuery": true,
+          "refId": "A",
+          "resultFormat": "time_series",
+          "alias": "$tag_rx_radio_id"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "dB"
+        },
+        "overrides": []
+      },
+      "options": {}
+    },
+    {
+      "type": "timeseries",
+      "title": "Drops by radio",
+      "id": 26,
+      "datasource": {
+        "type": "influxdb",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 8,
+        "x": 16,
+        "y": 35
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "influxdb",
+            "uid": "${datasource}"
+          },
+          "query": "SELECT count(\"rssi\") FROM \"openhop_packet\" WHERE \"repeater\" =~ /^$repeater$/ AND \"rx_radio_id\" =~ /^$radio$/ AND \"dropped\" = 'true' AND $timeFilter GROUP BY time($__interval), \"rx_radio_id\" fill(0)",
+          "rawQuery": true,
+          "refId": "A",
+          "resultFormat": "time_series",
+          "alias": "$tag_rx_radio_id"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "custom": {
+            "drawStyle": "bars",
+            "fillOpacity": 80,
+            "stacking": {
+              "mode": "normal"
+            }
+          }
+        },
+        "overrides": []
+      },
+      "options": {}
+    },
+    {
+      "type": "row",
+      "title": "Traffic",
+      "id": 27,
+      "collapsed": false,
+      "gridPos": {
+        "h": 1,
+        "w": 24,
+        "x": 0,
+        "y": 43
+      },
+      "panels": []
+    },
+    {
+      "type": "timeseries",
+      "title": "Packet rate (per minute)",
+      "id": 28,
+      "datasource": {
+        "type": "influxdb",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 44
       },
       "targets": [
         {
@@ -816,7 +1235,7 @@
     {
       "type": "timeseries",
       "title": "Packets by type",
-      "id": 20,
+      "id": 29,
       "datasource": {
         "type": "influxdb",
         "uid": "${datasource}"
@@ -825,7 +1244,7 @@
         "h": 8,
         "w": 12,
         "x": 12,
-        "y": 16
+        "y": 44
       },
       "targets": [
         {
@@ -857,7 +1276,7 @@
     {
       "type": "timeseries",
       "title": "Packets by route",
-      "id": 21,
+      "id": 30,
       "datasource": {
         "type": "influxdb",
         "uid": "${datasource}"
@@ -866,7 +1285,7 @@
         "h": 8,
         "w": 12,
         "x": 0,
-        "y": 24
+        "y": 52
       },
       "targets": [
         {
@@ -898,7 +1317,7 @@
     {
       "type": "timeseries",
       "title": "Drops by reason",
-      "id": 22,
+      "id": 31,
       "datasource": {
         "type": "influxdb",
         "uid": "${datasource}"
@@ -907,7 +1326,7 @@
         "h": 8,
         "w": 12,
         "x": 12,
-        "y": 24
+        "y": 52
       },
       "targets": [
         {
@@ -939,7 +1358,7 @@
     {
       "type": "timeseries",
       "title": "Flood vs direct (per minute)",
-      "id": 23,
+      "id": 32,
       "datasource": {
         "type": "influxdb",
         "uid": "${datasource}"
@@ -948,7 +1367,7 @@
         "h": 8,
         "w": 12,
         "x": 0,
-        "y": 32
+        "y": 60
       },
       "targets": [
         {
@@ -1005,7 +1424,7 @@
     {
       "type": "timeseries",
       "title": "Duplicates suppressed (per minute)",
-      "id": 24,
+      "id": 33,
       "datasource": {
         "type": "influxdb",
         "uid": "${datasource}"
@@ -1014,7 +1433,7 @@
         "h": 8,
         "w": 12,
         "x": 12,
-        "y": 32
+        "y": 60
       },
       "targets": [
         {
@@ -1057,20 +1476,20 @@
     {
       "type": "row",
       "title": "Airtime & listen-before-talk",
-      "id": 25,
+      "id": 34,
       "collapsed": false,
       "gridPos": {
         "h": 1,
         "w": 24,
         "x": 0,
-        "y": 40
+        "y": 68
       },
       "panels": []
     },
     {
       "type": "timeseries",
       "title": "Airtime used (seconds per minute)",
-      "id": 26,
+      "id": 35,
       "datasource": {
         "type": "influxdb",
         "uid": "${datasource}"
@@ -1079,7 +1498,7 @@
         "h": 8,
         "w": 8,
         "x": 0,
-        "y": 41
+        "y": 69
       },
       "targets": [
         {
@@ -1116,7 +1535,7 @@
     {
       "type": "timeseries",
       "title": "Duty-cycle budget",
-      "id": 27,
+      "id": 36,
       "datasource": {
         "type": "influxdb",
         "uid": "${datasource}"
@@ -1125,7 +1544,7 @@
         "h": 8,
         "w": 8,
         "x": 8,
-        "y": 41
+        "y": 69
       },
       "targets": [
         {
@@ -1186,7 +1605,7 @@
     {
       "type": "timeseries",
       "title": "LBT first-attempt success",
-      "id": 28,
+      "id": 37,
       "datasource": {
         "type": "influxdb",
         "uid": "${datasource}"
@@ -1195,7 +1614,7 @@
         "h": 8,
         "w": 8,
         "x": 16,
-        "y": 41
+        "y": 69
       },
       "targets": [
         {
@@ -1222,7 +1641,7 @@
     {
       "type": "timeseries",
       "title": "LBT attempts per transmission",
-      "id": 29,
+      "id": 38,
       "datasource": {
         "type": "influxdb",
         "uid": "${datasource}"
@@ -1231,7 +1650,7 @@
         "h": 8,
         "w": 12,
         "x": 0,
-        "y": 49
+        "y": 77
       },
       "targets": [
         {
@@ -1277,7 +1696,7 @@
     {
       "type": "timeseries",
       "title": "LBT busy channel / failed TX",
-      "id": 30,
+      "id": 39,
       "datasource": {
         "type": "influxdb",
         "uid": "${datasource}"
@@ -1286,7 +1705,7 @@
         "h": 8,
         "w": 12,
         "x": 12,
-        "y": 49
+        "y": 77
       },
       "targets": [
         {
@@ -1332,20 +1751,20 @@
     {
       "type": "row",
       "title": "RF",
-      "id": 31,
+      "id": 40,
       "collapsed": false,
       "gridPos": {
         "h": 1,
         "w": 24,
         "x": 0,
-        "y": 57
+        "y": 85
       },
       "panels": []
     },
     {
       "type": "timeseries",
       "title": "Packet RSSI",
-      "id": 32,
+      "id": 41,
       "datasource": {
         "type": "influxdb",
         "uid": "${datasource}"
@@ -1354,7 +1773,7 @@
         "h": 8,
         "w": 8,
         "x": 0,
-        "y": 58
+        "y": 86
       },
       "targets": [
         {
@@ -1379,7 +1798,7 @@
     {
       "type": "timeseries",
       "title": "Packet SNR",
-      "id": 33,
+      "id": 42,
       "datasource": {
         "type": "influxdb",
         "uid": "${datasource}"
@@ -1388,7 +1807,7 @@
         "h": 8,
         "w": 8,
         "x": 8,
-        "y": 58
+        "y": 86
       },
       "targets": [
         {
@@ -1413,7 +1832,7 @@
     {
       "type": "timeseries",
       "title": "Noise floor",
-      "id": 34,
+      "id": 43,
       "datasource": {
         "type": "influxdb",
         "uid": "${datasource}"
@@ -1422,7 +1841,7 @@
         "h": 8,
         "w": 8,
         "x": 16,
-        "y": 58
+        "y": 86
       },
       "targets": [
         {
@@ -1448,7 +1867,7 @@
     {
       "type": "timeseries",
       "title": "Airtime utilisation",
-      "id": 35,
+      "id": 44,
       "datasource": {
         "type": "influxdb",
         "uid": "${datasource}"
@@ -1457,7 +1876,7 @@
         "h": 8,
         "w": 8,
         "x": 0,
-        "y": 66
+        "y": 94
       },
       "targets": [
         {
@@ -1483,7 +1902,7 @@
     {
       "type": "timeseries",
       "title": "LBT retry rate",
-      "id": 36,
+      "id": 45,
       "datasource": {
         "type": "influxdb",
         "uid": "${datasource}"
@@ -1492,7 +1911,7 @@
         "h": 8,
         "w": 8,
         "x": 8,
-        "y": 66
+        "y": 94
       },
       "targets": [
         {
@@ -1518,7 +1937,7 @@
     {
       "type": "timeseries",
       "title": "Hops per received packet",
-      "id": 37,
+      "id": 46,
       "datasource": {
         "type": "influxdb",
         "uid": "${datasource}"
@@ -1527,7 +1946,7 @@
         "h": 8,
         "w": 8,
         "x": 16,
-        "y": 66
+        "y": 94
       },
       "targets": [
         {
@@ -1551,20 +1970,20 @@
     {
       "type": "row",
       "title": "Neighbours",
-      "id": 38,
+      "id": 47,
       "collapsed": false,
       "gridPos": {
         "h": 1,
         "w": 24,
         "x": 0,
-        "y": 74
+        "y": 102
       },
       "panels": []
     },
     {
       "type": "table",
       "title": "Heard nodes (latest advert)",
-      "id": 39,
+      "id": 48,
       "datasource": {
         "type": "influxdb",
         "uid": "${datasource}"
@@ -1573,7 +1992,7 @@
         "h": 10,
         "w": 12,
         "x": 0,
-        "y": 75
+        "y": 103
       },
       "targets": [
         {
@@ -1602,7 +2021,7 @@
     {
       "type": "geomap",
       "title": "Node map",
-      "id": 40,
+      "id": 49,
       "datasource": {
         "type": "influxdb",
         "uid": "${datasource}"
@@ -1611,7 +2030,7 @@
         "h": 10,
         "w": 12,
         "x": 12,
-        "y": 75
+        "y": 103
       },
       "targets": [
         {
@@ -1661,7 +2080,7 @@
     {
       "type": "timeseries",
       "title": "Neighbour link quality (EWMA SNR)",
-      "id": 41,
+      "id": 50,
       "datasource": {
         "type": "influxdb",
         "uid": "${datasource}"
@@ -1670,7 +2089,7 @@
         "h": 8,
         "w": 12,
         "x": 0,
-        "y": 85
+        "y": 113
       },
       "targets": [
         {
@@ -1696,7 +2115,7 @@
     {
       "type": "timeseries",
       "title": "Neighbour link score (EWMA)",
-      "id": 42,
+      "id": 51,
       "datasource": {
         "type": "influxdb",
         "uid": "${datasource}"
@@ -1705,7 +2124,7 @@
         "h": 8,
         "w": 12,
         "x": 12,
-        "y": 85
+        "y": 113
       },
       "targets": [
         {
@@ -1732,7 +2151,7 @@
     {
       "type": "table",
       "title": "Neighbour links",
-      "id": 43,
+      "id": 52,
       "datasource": {
         "type": "influxdb",
         "uid": "${datasource}"
@@ -1741,7 +2160,7 @@
         "h": 8,
         "w": 24,
         "x": 0,
-        "y": 93
+        "y": 121
       },
       "targets": [
         {
@@ -1915,20 +2334,20 @@
     {
       "type": "row",
       "title": "System",
-      "id": 44,
+      "id": 53,
       "collapsed": false,
       "gridPos": {
         "h": 1,
         "w": 24,
         "x": 0,
-        "y": 101
+        "y": 129
       },
       "panels": []
     },
     {
       "type": "timeseries",
       "title": "CPU / memory / disk",
-      "id": 45,
+      "id": 54,
       "datasource": {
         "type": "influxdb",
         "uid": "${datasource}"
@@ -1937,7 +2356,7 @@
         "h": 8,
         "w": 12,
         "x": 0,
-        "y": 102
+        "y": 130
       },
       "targets": [
         {
@@ -1985,7 +2404,7 @@
     {
       "type": "timeseries",
       "title": "Temperature",
-      "id": 46,
+      "id": 55,
       "datasource": {
         "type": "influxdb",
         "uid": "${datasource}"
@@ -1994,7 +2413,7 @@
         "h": 8,
         "w": 12,
         "x": 12,
-        "y": 102
+        "y": 130
       },
       "targets": [
         {
@@ -2020,7 +2439,7 @@
     {
       "type": "timeseries",
       "title": "Load average",
-      "id": 47,
+      "id": 56,
       "datasource": {
         "type": "influxdb",
         "uid": "${datasource}"
@@ -2029,7 +2448,7 @@
         "h": 8,
         "w": 8,
         "x": 0,
-        "y": 110
+        "y": 138
       },
       "targets": [
         {
@@ -2075,7 +2494,7 @@
     {
       "type": "timeseries",
       "title": "Network throughput",
-      "id": 48,
+      "id": 57,
       "datasource": {
         "type": "influxdb",
         "uid": "${datasource}"
@@ -2084,7 +2503,7 @@
         "h": 8,
         "w": 8,
         "x": 8,
-        "y": 110
+        "y": 138
       },
       "targets": [
         {
@@ -2121,7 +2540,7 @@
     {
       "type": "timeseries",
       "title": "Memory",
-      "id": 49,
+      "id": 58,
       "datasource": {
         "type": "influxdb",
         "uid": "${datasource}"
@@ -2130,7 +2549,7 @@
         "h": 8,
         "w": 8,
         "x": 16,
-        "y": 110
+        "y": 138
       },
       "targets": [
         {
@@ -2178,20 +2597,20 @@
     {
       "type": "row",
       "title": "GPS",
-      "id": 50,
+      "id": 59,
       "collapsed": false,
       "gridPos": {
         "h": 1,
         "w": 24,
         "x": 0,
-        "y": 118
+        "y": 146
       },
       "panels": []
     },
     {
       "type": "stat",
       "title": "Fix",
-      "id": 51,
+      "id": 60,
       "datasource": {
         "type": "influxdb",
         "uid": "${datasource}"
@@ -2200,7 +2619,7 @@
         "h": 4,
         "w": 4,
         "x": 0,
-        "y": 119
+        "y": 147
       },
       "targets": [
         {
@@ -2247,7 +2666,7 @@
     {
       "type": "stat",
       "title": "Satellites used",
-      "id": 52,
+      "id": 61,
       "datasource": {
         "type": "influxdb",
         "uid": "${datasource}"
@@ -2256,7 +2675,7 @@
         "h": 4,
         "w": 4,
         "x": 4,
-        "y": 119
+        "y": 147
       },
       "targets": [
         {
@@ -2287,7 +2706,7 @@
     {
       "type": "stat",
       "title": "HDOP",
-      "id": 53,
+      "id": 62,
       "datasource": {
         "type": "influxdb",
         "uid": "${datasource}"
@@ -2296,7 +2715,7 @@
         "h": 4,
         "w": 4,
         "x": 8,
-        "y": 119
+        "y": 147
       },
       "targets": [
         {
@@ -2346,7 +2765,7 @@
     {
       "type": "stat",
       "title": "Altitude",
-      "id": 54,
+      "id": 63,
       "datasource": {
         "type": "influxdb",
         "uid": "${datasource}"
@@ -2355,7 +2774,7 @@
         "h": 4,
         "w": 4,
         "x": 12,
-        "y": 119
+        "y": 147
       },
       "targets": [
         {
@@ -2388,7 +2807,7 @@
     {
       "type": "stat",
       "title": "Fix age",
-      "id": 55,
+      "id": 64,
       "datasource": {
         "type": "influxdb",
         "uid": "${datasource}"
@@ -2397,7 +2816,7 @@
         "h": 4,
         "w": 4,
         "x": 16,
-        "y": 119
+        "y": 147
       },
       "targets": [
         {
@@ -2430,7 +2849,7 @@
     {
       "type": "stat",
       "title": "Satellite SNR (avg)",
-      "id": 56,
+      "id": 65,
       "datasource": {
         "type": "influxdb",
         "uid": "${datasource}"
@@ -2439,7 +2858,7 @@
         "h": 4,
         "w": 4,
         "x": 20,
-        "y": 119
+        "y": 147
       },
       "targets": [
         {
@@ -2472,7 +2891,7 @@
     {
       "type": "timeseries",
       "title": "Satellites",
-      "id": 57,
+      "id": 66,
       "datasource": {
         "type": "influxdb",
         "uid": "${datasource}"
@@ -2481,7 +2900,7 @@
         "h": 8,
         "w": 12,
         "x": 0,
-        "y": 123
+        "y": 151
       },
       "targets": [
         {
@@ -2504,7 +2923,7 @@
     {
       "type": "timeseries",
       "title": "Dilution of precision",
-      "id": 58,
+      "id": 67,
       "datasource": {
         "type": "influxdb",
         "uid": "${datasource}"
@@ -2513,7 +2932,7 @@
         "h": 8,
         "w": 12,
         "x": 12,
-        "y": 123
+        "y": 151
       },
       "targets": [
         {
@@ -2536,20 +2955,20 @@
     {
       "type": "row",
       "title": "Packets & logs",
-      "id": 59,
+      "id": 68,
       "collapsed": false,
       "gridPos": {
         "h": 1,
         "w": 24,
         "x": 0,
-        "y": 131
+        "y": 159
       },
       "panels": []
     },
     {
       "type": "table",
       "title": "Recent packets",
-      "id": 60,
+      "id": 69,
       "datasource": {
         "type": "influxdb",
         "uid": "${datasource}"
@@ -2558,7 +2977,7 @@
         "h": 10,
         "w": 24,
         "x": 0,
-        "y": 132
+        "y": 160
       },
       "targets": [
         {
@@ -2581,7 +3000,7 @@
     {
       "type": "table",
       "title": "Repeater log",
-      "id": 61,
+      "id": 70,
       "datasource": {
         "type": "influxdb",
         "uid": "${datasource}"
@@ -2590,7 +3009,7 @@
         "h": 12,
         "w": 24,
         "x": 0,
-        "y": 142
+        "y": 170
       },
       "targets": [
         {
@@ -2613,20 +3032,20 @@
     {
       "type": "row",
       "title": "History (imported from the Repeater, continued live)",
-      "id": 62,
+      "id": 71,
       "collapsed": false,
       "gridPos": {
         "h": 1,
         "w": 24,
         "x": 0,
-        "y": 154
+        "y": 182
       },
       "panels": []
     },
     {
       "type": "timeseries",
       "title": "Long-term traffic (RRD, packets/min)",
-      "id": 63,
+      "id": 72,
       "datasource": {
         "type": "influxdb",
         "uid": "${datasource}"
@@ -2635,7 +3054,7 @@
         "h": 8,
         "w": 12,
         "x": 0,
-        "y": 155
+        "y": 183
       },
       "targets": [
         {
@@ -2658,7 +3077,7 @@
     {
       "type": "timeseries",
       "title": "Long-term RF (RRD)",
-      "id": 64,
+      "id": 73,
       "datasource": {
         "type": "influxdb",
         "uid": "${datasource}"
@@ -2667,7 +3086,7 @@
         "h": 8,
         "w": 12,
         "x": 12,
-        "y": 155
+        "y": 183
       },
       "targets": [
         {
@@ -2690,7 +3109,7 @@
     {
       "type": "timeseries",
       "title": "Noise floor samples",
-      "id": 65,
+      "id": 74,
       "datasource": {
         "type": "influxdb",
         "uid": "${datasource}"
@@ -2699,7 +3118,7 @@
         "h": 8,
         "w": 8,
         "x": 0,
-        "y": 163
+        "y": 191
       },
       "targets": [
         {
@@ -2724,7 +3143,7 @@
     {
       "type": "timeseries",
       "title": "Adverts received by contact type",
-      "id": 66,
+      "id": 75,
       "datasource": {
         "type": "influxdb",
         "uid": "${datasource}"
@@ -2733,7 +3152,7 @@
         "h": 8,
         "w": 8,
         "x": 8,
-        "y": 163
+        "y": 191
       },
       "targets": [
         {
@@ -2765,7 +3184,7 @@
     {
       "type": "timeseries",
       "title": "CRC errors",
-      "id": 67,
+      "id": 76,
       "datasource": {
         "type": "influxdb",
         "uid": "${datasource}"
@@ -2774,7 +3193,7 @@
         "h": 8,
         "w": 8,
         "x": 16,
-        "y": 163
+        "y": 191
       },
       "targets": [
         {
@@ -2803,20 +3222,20 @@
     {
       "type": "row",
       "title": "Exporter health",
-      "id": 68,
+      "id": 77,
       "collapsed": false,
       "gridPos": {
         "h": 1,
         "w": 24,
         "x": 0,
-        "y": 171
+        "y": 199
       },
       "panels": []
     },
     {
       "type": "timeseries",
       "title": "Lines written per minute",
-      "id": 69,
+      "id": 78,
       "datasource": {
         "type": "influxdb",
         "uid": "${datasource}"
@@ -2825,7 +3244,7 @@
         "h": 8,
         "w": 8,
         "x": 0,
-        "y": 172
+        "y": 200
       },
       "targets": [
         {
@@ -2849,7 +3268,7 @@
     {
       "type": "timeseries",
       "title": "Spool backlog",
-      "id": 70,
+      "id": 79,
       "datasource": {
         "type": "influxdb",
         "uid": "${datasource}"
@@ -2858,7 +3277,7 @@
         "h": 8,
         "w": 8,
         "x": 8,
-        "y": 172
+        "y": 200
       },
       "targets": [
         {
@@ -2884,7 +3303,7 @@
     {
       "type": "timeseries",
       "title": "Stream connections",
-      "id": 71,
+      "id": 80,
       "datasource": {
         "type": "influxdb",
         "uid": "${datasource}"
@@ -2893,7 +3312,7 @@
         "h": 8,
         "w": 8,
         "x": 16,
-        "y": 172
+        "y": 200
       },
       "targets": [
         {
@@ -2917,7 +3336,7 @@
     {
       "type": "state-timeline",
       "title": "Repeater API endpoints",
-      "id": 72,
+      "id": 81,
       "datasource": {
         "type": "influxdb",
         "uid": "${datasource}"
@@ -2926,7 +3345,7 @@
         "h": 10,
         "w": 16,
         "x": 0,
-        "y": 180
+        "y": 208
       },
       "targets": [
         {
@@ -2970,7 +3389,7 @@
     {
       "type": "timeseries",
       "title": "API response size",
-      "id": 73,
+      "id": 82,
       "datasource": {
         "type": "influxdb",
         "uid": "${datasource}"
@@ -2979,7 +3398,7 @@
         "h": 10,
         "w": 8,
         "x": 16,
-        "y": 180
+        "y": 208
       },
       "targets": [
         {

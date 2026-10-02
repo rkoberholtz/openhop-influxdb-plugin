@@ -19,6 +19,7 @@ from openhop_influxdb_plugin.streams.snapshots import (
     advert_points,
     flatten_numeric,
     generic_points,
+    radio_points,
 )
 from openhop_influxdb_plugin.writer import InfluxWriter
 
@@ -283,7 +284,7 @@ def test_snapshot_stream(ctx):
     c = ctx()
     assert SnapshotStream(c).poll() > 0
     names = c.writer.measurements()
-    assert {"openhop_advert", "openhop_gps", "openhop_db"} <= names
+    assert {"openhop_advert", "openhop_radio", "openhop_gps", "openhop_db"} <= names
     gps = next(p for p in c.writer.points if p.measurement == "openhop_gps")
     assert gps.fields["latitude"] == 40.0 and gps.fields["fix_valid"] == 1.0
     db = next(p for p in c.writer.points if p.measurement == "openhop_db")
@@ -309,3 +310,50 @@ def test_flatten_and_generic_list():
         ({"item": "_all"}, {"items": 2.0}),
     ]
     assert encode(points[0]) == "openhop_rooms,item=General clients=3.0 7"
+
+
+def test_radio_points_multi_radio_inherits_top_level_settings():
+    stats = {
+        "radio_type": "sx1262",
+        "radio_stack": {"mode": "multi", "radio_ids": ["SP0.0", "SP0.1"], "default_radio": "SP0.0"},
+        "radios": [
+            {"id": "SP0.0", "sx1262": {"bus_id": 0}},
+            {
+                "id": "SP0.1",
+                "radio_type": "sx1262_ch341",
+                "radio": {"frequency": 864200000, "spreading_factor": 11},
+                "modem_tcp": {"token": "secret"},
+            },
+        ],
+        "config": {"radio": {"frequency": 869618000, "tx_power": 14, "bandwidth": 62500}},
+    }
+    points = {p.tags["radio_id"]: p for p in radio_points(stats, 5)}
+    assert points["SP0.0"].tags == {"radio_id": "SP0.0", "radio_type": "sx1262", "default": "true"}
+    assert points["SP0.0"].fields == {
+        "configured": 1.0,
+        "frequency_hz": 869618000.0,
+        "tx_power_dbm": 14.0,
+        "bandwidth_hz": 62500.0,
+    }
+    assert points["SP0.1"].tags["radio_type"] == "sx1262_ch341"
+    assert points["SP0.1"].tags["default"] == "false"
+    assert points["SP0.1"].fields == {
+        "configured": 1.0,
+        "frequency_hz": 864200000.0,
+        "spreading_factor": 11.0,
+    }
+    assert "secret" not in "".join(encode(p) or "" for p in points.values())
+
+
+def test_radio_points_single_radio_uses_stack_id():
+    stats = {
+        "radio_type": "sx1262",
+        "radio_stack": {"mode": "single", "radio_ids": ["radio0"], "default_radio": "radio0"},
+        "radios": [],
+        "config": {"radio": {"frequency": 869618000}},
+    }
+    [point] = radio_points(stats, 5)
+    assert point.tags == {"radio_id": "radio0", "radio_type": "sx1262", "default": "true"}
+    assert point.fields["frequency_hz"] == 869618000.0
+    assert radio_points({}, 5)[0].tags["radio_id"] == "radio0"
+    assert radio_points(None, 5) == []

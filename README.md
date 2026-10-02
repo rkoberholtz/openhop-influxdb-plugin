@@ -31,6 +31,7 @@ several repeaters can share one bucket.
 | `openhop_packet` | `/ws/packets` + `/api/bulk_packets` | `type`, `type_name`, `route`, `route_name`, `transmitted`, `is_duplicate`, `dropped`, `drop_reason`, `rx_radio_id`, `tx_radio_id` | `rssi`, `snr`, `score`, `length`, `payload_length`, `tx_delay_ms`, `airtime_ms`, `lbt_attempts`, `lbt_channel_busy`, `hop_count`, `original_path`, `forwarded_path`, `packet_hash`, `src_hash`, `dst_hash`, `path_hash`, … |
 | `openhop_log` | `/api/logs_stream` | `level`, `logger` | `message`, `log_id` |
 | `openhop_advert` | `/api/stats` `neighbors` | `pubkey`, `contact_type`, `is_repeater`, `zero_hop` | `node_name`, `rssi`, `snr`, `advert_count`, `first_seen`, `last_seen`, `last_seen_age_seconds`, `latitude`, `longitude` |
+| `openhop_radio` | `/api/stats` `radios` + `radio_stack` (one point per radio; air settings inherit from the top-level `radio:` like the Repeater does) | `radio_id`, `radio_type`, `default` | `frequency_hz`, `bandwidth_hz`, `spreading_factor`, `coding_rate`, `tx_power_dbm`, `preamble_length`, `configured` |
 | `openhop_gps` | `/api/gps` | `state` | fix, satellites, DOP, speed, `latitude`, `longitude`, `altitude_m` |
 | `openhop_identities`, `openhop_acl`, `openhop_rooms`, `openhop_db`, `openhop_mqtt`, `openhop_crc_errors`, `openhop_advert_rate_limit` | matching `/api/*` endpoints | `item` for list payloads | every numeric value, flattened (`a_b_c`) |
 | `openhop_advert_received` | `/api/adverts_by_contact_type` (every advert the Repeater stored) | `pubkey`, `contact_type`, `is_repeater`, `zero_hop`, `new_neighbor` | `node_name`, `rssi`, `snr`, `route_type`, `advert_count`, `first_seen`, `last_seen`, `latitude`, `longitude` |
@@ -51,6 +52,11 @@ Notes on the schema:
 - **Hashes are fields, not tags**, to keep series cardinality low. `pubkey` on
   `openhop_advert` and `peer_hash` on neighbour links are tags. Expect one series
   per heard node.
+- **Per-radio data comes from packets.** On a multi-radio Repeater the counters,
+  noise floor, radio status and LBT stats in `/api/stats` cover the whole stack (noise
+  floor and status are the default radio's). Only packet records say which radio
+  received (`rx_radio_id`) and sent (`tx_radio_id`) them, so the dashboard's
+  **Per radio** row is built from `openhop_packet`.
 - **Packets are idempotent.** A packet seen live and again during backfill gets
   the same timestamp and tags, so InfluxDB overwrites it instead of duplicating it.
 
@@ -260,6 +266,7 @@ WebSocket and the `/api/logs_stream` SSE feed with live synthetic data:
 
 ```bash
 .venv/bin/python dev/fake_repeater.py --port 8765 --token dev-token
+# add --radios 2 for a two-radio bridge stack (SP0.0 / SP0.1)
 # then use "repeater_url": "http://127.0.0.1:8765", "repeater_api_token": "dev-token"
 ```
 

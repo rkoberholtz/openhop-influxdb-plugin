@@ -150,8 +150,65 @@ def gps_point(gps: Any, ts: int, *, include_locations: bool) -> Point | None:
     return Point("openhop_gps", fields, tags, ts)
 
 
+# radio: settings key -> field name. Only air settings; hardware sections (pins,
+# USB addresses, modem tokens) are deliberately left out.
+RADIO_FIELDS = {
+    "frequency": "frequency_hz",
+    "tx_power": "tx_power_dbm",
+    "bandwidth": "bandwidth_hz",
+    "spreading_factor": "spreading_factor",
+    "coding_rate": "coding_rate",
+    "preamble_length": "preamble_length",
+}
+
+
+def radio_points(stats: Any, ts: int) -> list[Point]:
+    """One point per radio in the Repeater's radio stack, from /api/stats.
+
+    A ``radios:`` entry inherits the top-level ``radio_type`` and ``radio`` air
+    settings unless it sets its own (as the Repeater does when building it). A
+    single-radio Repeater has no ``radios:`` list; it gets one point for the id the
+    radio stack reports.
+    """
+    if not isinstance(stats, dict):
+        return []
+    config = stats.get("config") if isinstance(stats.get("config"), dict) else {}
+    stack = stats.get("radio_stack") if isinstance(stats.get("radio_stack"), dict) else {}
+    base_radio = config.get("radio") if isinstance(config.get("radio"), dict) else {}
+    base_type = stats.get("radio_type") or config.get("radio_type")
+
+    entries: dict[str, dict[str, Any]] = {}
+    radios = stats.get("radios") or config.get("radios")
+    if isinstance(radios, list):
+        for entry in radios:
+            if isinstance(entry, dict) and (entry.get("id") or entry.get("radio_id")):
+                entries[str(entry.get("id") or entry.get("radio_id"))] = entry
+    stack_ids = stack.get("radio_ids") if isinstance(stack.get("radio_ids"), list) else []
+    for rid in stack_ids:
+        entries.setdefault(str(rid), {})
+    if not entries:
+        entries[str(stack.get("default_radio") or "radio0")] = {}
+
+    default = str(stack.get("default_radio") or next(iter(entries)))
+    points = []
+    for rid, entry in entries.items():
+        air = entry.get("radio") if isinstance(entry.get("radio"), dict) else base_radio
+        fields: dict[str, Any] = {"configured": 1.0}
+        for key, name in RADIO_FIELDS.items():
+            number = _num(air.get(key))
+            if number is not None:
+                fields[name] = number
+        tags = {
+            "radio_id": rid,
+            "radio_type": str(entry.get("radio_type") or base_type or "unknown"),
+            "default": "true" if rid == default else "false",
+        }
+        points.append(Point("openhop_radio", fields, tags, ts))
+    return points
+
+
 class SnapshotStream(PollingWorker):
-    """Periodic inventory: node adverts, GPS and assorted status endpoints."""
+    """Periodic inventory: node adverts, radios, GPS and assorted status endpoints."""
 
     stream_name = "snapshots"
 
@@ -173,6 +230,7 @@ class SnapshotStream(PollingWorker):
                         stats.get("neighbors"), ts, include_locations=cfg.include_locations
                     )
                 )
+                points.extend(radio_points(stats, ts))
         except RepeaterAPIError as exc:
             errors.append(str(exc))
 

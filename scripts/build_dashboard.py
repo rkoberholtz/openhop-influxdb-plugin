@@ -155,11 +155,76 @@ row("Identity")
 panel("table", "Repeater", [info_table("openhop_repeater_info", [
     "node_name", "site_name", "local_hash", "version", "core_version", "radio_type"])],
     0, 10, 5, extra={"transformations": [hide_info_cols]})
-panel("table", "Radio", [info_table("openhop_repeater_radio_info", [
-    "default_radio", "type", "mode", "tx_mode", "status"])],
+panel("table", "Radio stack", [info_table("openhop_repeater_radio_info", [
+    "mode", "tx_mode", "default_radio", "status"])],
     10, 8, 5, extra={"transformations": [hide_info_cols]})
 panel("table", "Host", [info_table("openhop_system_info", ["os", "kernel", "arch"])],
       18, 6, 5, extra={"transformations": [hide_info_cols]})
+panel("table", "Radios", [target(
+    'SELECT last("frequency_hz") / 1000000 AS "frequency (MHz)", '
+    'last("bandwidth_hz") / 1000 AS "bandwidth (kHz)", last("spreading_factor") AS "SF", '
+    'last("coding_rate") AS "CR", last("tx_power_dbm") AS "TX power (dBm)" '
+    f'FROM "openhop_radio" WHERE {R} AND $timeFilter '
+    'GROUP BY "radio_id", "radio_type", "default"', fmt="table")],
+    0, 24, 5, extra={"transformations": [
+        {"id": "organize", "options": {"excludeByName": {"Time": True}}},
+        {"id": "sortBy", "options": {"sort": [{"field": "radio_id"}]}},
+    ], "fieldConfig": {"defaults": {}, "overrides": [
+        {"matcher": {"id": "byName", "options": "frequency (MHz)"},
+         "properties": [{"id": "decimals", "value": 3}]}]}})
+
+# -- Per radio -----------------------------------------------------------------
+# Packet records carry the receiving and transmitting radio, so these panels split
+# traffic by radio. The Repeater's counters, noise floor and LBT stats are totals
+# for the whole stack and cannot be split this way.
+RX = f'{R} AND "rx_radio_id" =~ /^$radio$/'
+TX = f'{R} AND "tx_radio_id" =~ /^$radio$/'
+row("Per radio")
+panel("table", "Radio summary", [
+    target(f'SELECT count("rssi") AS "received", mean("rssi") AS "mean RSSI (dBm)", '
+           f'mean("snr") AS "mean SNR (dB)" FROM "openhop_packet" WHERE {RX} AND $timeFilter '
+           'GROUP BY "rx_radio_id"', "A", fmt="table"),
+    target(f'SELECT count("rssi") AS "dropped" FROM "openhop_packet" WHERE {RX} '
+           'AND "dropped" = \'true\' AND $timeFilter GROUP BY "rx_radio_id"', "B", fmt="table"),
+    target(f'SELECT count("rssi") AS "duplicates" FROM "openhop_packet" WHERE {RX} '
+           'AND "is_duplicate" = \'true\' AND $timeFilter GROUP BY "rx_radio_id"', "C",
+           fmt="table"),
+], 0, 12, 6, extra={"transformations": [
+    {"id": "merge", "options": {}},
+    {"id": "organize", "options": {"excludeByName": {"Time": True},
+                                   "renameByName": {"rx_radio_id": "radio"}}},
+], "fieldConfig": {"defaults": {"decimals": 1}, "overrides": [
+    {"matcher": {"id": "byRegexp", "options": "received|dropped|duplicates"},
+     "properties": [{"id": "decimals", "value": 0}]}]}})
+panel("table", "Packet types by radio", [target(
+    f'SELECT count("rssi") FROM "openhop_packet" WHERE {RX} AND $timeFilter '
+    'GROUP BY "rx_radio_id", "type_name"', fmt="table")], 12, 12, 6,
+    extra={"transformations": [
+        {"id": "merge", "options": {}},
+        {"id": "groupingToMatrix", "options": {
+            "columnField": "rx_radio_id", "rowField": "type_name", "valueField": "count",
+            "emptyValue": "zero"}},
+    ]})
+panel("timeseries", "Received by radio", [target(
+    f'SELECT count("rssi") FROM "openhop_packet" WHERE {RX} AND $timeFilter '
+    'GROUP BY time($__interval), "rx_radio_id" fill(0)', alias="$tag_rx_radio_id")],
+    0, 12, extra=bars())
+panel("timeseries", "Transmitted by radio", [target(
+    f'SELECT count("rssi") FROM "openhop_packet" WHERE {TX} AND "transmitted" = \'true\' '
+    'AND $timeFilter GROUP BY time($__interval), "tx_radio_id" fill(0)',
+    alias="$tag_tx_radio_id")], 12, 12, extra=bars())
+panel("timeseries", "RSSI by radio", [target(
+    f'SELECT mean("rssi") FROM "openhop_packet" WHERE {RX} AND $timeFilter '
+    'GROUP BY time($__interval), "rx_radio_id" fill(none)', alias="$tag_rx_radio_id")],
+    0, 8, unit="dBm")
+panel("timeseries", "SNR by radio", [target(
+    f'SELECT mean("snr") FROM "openhop_packet" WHERE {RX} AND $timeFilter '
+    'GROUP BY time($__interval), "rx_radio_id" fill(none)', alias="$tag_rx_radio_id")],
+    8, 8, unit="dB")
+panel("timeseries", "Drops by radio", [target(
+    f'SELECT count("rssi") FROM "openhop_packet" WHERE {RX} AND "dropped" = \'true\' '
+    'AND $timeFilter GROUP BY time($__interval), "rx_radio_id" fill(0)',
+    alias="$tag_rx_radio_id")], 16, 8, extra=bars())
 
 # -- Traffic -------------------------------------------------------------------
 row("Traffic")
@@ -442,6 +507,18 @@ dashboard = {
                 "type": "query",
                 "datasource": DS,
                 "query": 'SHOW TAG VALUES FROM "openhop_repeater_up" WITH KEY = "repeater"',
+                "refresh": 2,
+                "multi": True,
+                "includeAll": True,
+                "current": {"text": "All", "value": "$__all"},
+            },
+            {
+                "name": "radio",
+                "label": "Radio",
+                "type": "query",
+                "datasource": DS,
+                "query": 'SHOW TAG VALUES FROM "openhop_packet" WITH KEY = "rx_radio_id" '
+                'WHERE "repeater" =~ /^$repeater$/',
                 "refresh": 2,
                 "multi": True,
                 "includeAll": True,

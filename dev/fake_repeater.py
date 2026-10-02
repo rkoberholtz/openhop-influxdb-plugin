@@ -41,8 +41,10 @@ NODES = {
 
 
 class FakeRepeater:
-    def __init__(self, token: str):
+    def __init__(self, token: str, radios: int = 1):
         self.token = token
+        # Multi-radio stacks use ids like the SPI-bus ones a real Repeater reports.
+        self.radio_ids = [f"SP0.{i}" for i in range(radios)] if radios > 1 else ["radio0"]
         self.started = time.time()
         self.counters = dict.fromkeys(
             [
@@ -94,7 +96,11 @@ class FakeRepeater:
         duplicate = random.random() < 0.15
         dropped = duplicate or random.random() < 0.05
         transmitted = not dropped and random.random() < 0.7
-        rssi = round(random.gauss(-98, 8))
+        rx_radio = random.choice(self.radio_ids)
+        rx_index = self.radio_ids.index(rx_radio)
+        # Bridge mode: TX on the other radio of a pair.
+        tx_radio = self.radio_ids[(rx_index + 1) % len(self.radio_ids)]
+        rssi = round(random.gauss(-98 - 8 * rx_index, 8))
         snr = round(random.gauss(4, 4), 2)
         hops = [f"{random.randrange(256):02x}" for _ in range(random.randint(0, 4))]
         c = self.counters
@@ -123,8 +129,8 @@ class FakeRepeater:
             "score": round(random.random(), 3),
             "tx_delay_ms": round(random.uniform(0, 600), 1) if transmitted else 0,
             "airtime_ms": round(random.uniform(80, 400), 1) if transmitted else None,
-            "rx_radio_id": "radio0",
-            "tx_radio_id": "radio0" if transmitted else None,
+            "rx_radio_id": rx_radio,
+            "tx_radio_id": tx_radio if transmitted else None,
             "transmitted": transmitted,
             "is_duplicate": duplicate,
             "drop_reason": "duplicate" if duplicate else ("policy" if dropped else None),
@@ -300,8 +306,32 @@ class FakeRepeater:
                 "core_version": "1.4.0",
                 "radio_type": "sx1262",
                 "radio_status": "ok",
-                "radio_stack": {"mode": "single", "default_radio": "radio0", "tx_mode": "lbt"},
-                "config": {"node_name": "dev-fake-rpt"},
+                "radio_stack": {
+                    "mode": "multi" if len(self.radio_ids) > 1 else "single",
+                    "radio_ids": self.radio_ids,
+                    "default_radio": self.radio_ids[0],
+                    "tx_mode": "bridge" if len(self.radio_ids) > 1 else "default",
+                    "fabric": len(self.radio_ids) > 1,
+                },
+                "radios": [
+                    {"id": rid, "radio": {"frequency": 869618000 - 5_000_000 * i}}
+                    if i
+                    else {"id": rid}
+                    for i, rid in enumerate(self.radio_ids)
+                ]
+                if len(self.radio_ids) > 1
+                else [],
+                "config": {
+                    "node_name": "dev-fake-rpt",
+                    "radio": {
+                        "frequency": 869618000,
+                        "tx_power": 14,
+                        "bandwidth": 62500,
+                        "spreading_factor": 8,
+                        "coding_rate": 8,
+                        "preamble_length": 32,
+                    },
+                },
                 "gps": {
                     "enabled": True,
                     "status": {"fix_valid": True},
@@ -602,8 +632,8 @@ class FakeRepeater:
         return resp
 
 
-async def main(port: int, token: str) -> None:
-    fake = FakeRepeater(token)
+async def main(port: int, token: str, radios: int) -> None:
+    fake = FakeRepeater(token, radios)
     fake.seed_history()
     for _ in range(40):
         fake.make_log()
@@ -637,5 +667,6 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--port", type=int, default=8765)
     parser.add_argument("--token", default="dev-token")
+    parser.add_argument("--radios", type=int, default=1, help="radios in the stack (2 = bridge)")
     args = parser.parse_args()
-    asyncio.run(main(args.port, args.token))
+    asyncio.run(main(args.port, args.token, args.radios))

@@ -49,7 +49,7 @@ jobs:
           cd "$smoke"
           "$smoke/venv/bin/openhop-influxdb" --version
           OPENHOP_PLUGIN_DATA="$smoke/data" "$smoke/venv/bin/openhop-influxdb" --check-config
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v3  # Gitea Actions does not support v4
         if: matrix.python-version == '3.11'
         with:
           name: wheel

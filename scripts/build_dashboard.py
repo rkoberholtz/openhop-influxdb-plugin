@@ -85,6 +85,36 @@ def rate(measurement: str) -> str:
     )
 
 
+def last_field(measurement: str, field: str) -> str:
+    return f'SELECT last("{field}") FROM "{measurement}" WHERE {R} AND $timeFilter'
+
+
+def info_table(measurement: str, tags: list[str]) -> dict:
+    by = ", ".join(f'"{t}"' for t in tags)
+    return target(
+        f'SELECT last("value") FROM "{measurement}" WHERE {R} AND $timeFilter GROUP BY {by}',
+        fmt="table",
+    )
+
+
+def link_metric(measurement: str, name: str, ref: str) -> dict:
+    return target(
+        f'SELECT last("value") AS "{name}" FROM "{measurement}" WHERE {R} AND $timeFilter '
+        'GROUP BY "peer_hash"',
+        ref,
+        fmt="table",
+    )
+
+
+def bars(stacked: bool = True) -> dict:
+    custom = {"drawStyle": "bars", "fillOpacity": 80}
+    if stacked:
+        custom["stacking"] = {"mode": "normal"}
+    return {"fieldConfig": {"defaults": {"custom": custom}, "overrides": []}}
+
+
+hide_info_cols = {"id": "organize", "options": {"excludeByName": {"Time": True, "last": True}}}
+
 stat_opts = {"reduceOptions": {"calcs": ["lastNotNull"]}, "colorMode": "value", "graphMode": "area"}
 
 # -- Overview ------------------------------------------------------------------
@@ -103,6 +133,33 @@ panel("stat", "Airtime utilisation", [target(last_value("openhop_repeater_utiliz
       16, 4, 4, unit="percent", options=stat_opts)
 panel("stat", "RX / hour", [target(last_value("openhop_repeater_rx_per_hour"))], 20, 4, 4,
       options=stat_opts)
+panel("stat", "Radio", [target(last_value("openhop_repeater_radio_up"))], 0, 4, 4,
+      extra={"fieldConfig": {"defaults": {"mappings": [{"type": "value", "options": {
+          "0": {"text": "DOWN", "color": "red"}, "1": {"text": "UP", "color": "green"}}}]},
+          "overrides": []}}, options=stat_opts)
+panel("stat", "Last packet heard", [target(
+    f'SELECT last("value") * 1000 FROM "openhop_repeater_last_packet_timestamp_seconds" '
+    f"WHERE {R} AND $timeFilter")], 4, 4, 4, unit="dateTimeFromNow",
+    options={**stat_opts, "graphMode": "none"})
+panel("stat", "Last packet RSSI", [target(last_value("openhop_repeater_last_packet_rssi_dbm"))],
+      8, 4, 4, unit="dBm", options=stat_opts)
+panel("stat", "Last packet SNR", [target(last_value("openhop_repeater_last_packet_snr_db"))],
+      12, 4, 4, unit="dB", options=stat_opts)
+panel("stat", "Forwarded / hour", [target(last_value("openhop_repeater_forwarded_per_hour"))],
+      16, 4, 4, options=stat_opts)
+panel("stat", "Zero-hop neighbours", [target(last_value("openhop_repeater_zero_hop_neighbors"))],
+      20, 4, 4, options=stat_opts)
+
+# -- Identity ------------------------------------------------------------------
+row("Identity")
+panel("table", "Repeater", [info_table("openhop_repeater_info", [
+    "node_name", "site_name", "local_hash", "version", "core_version", "radio_type"])],
+    0, 10, 5, extra={"transformations": [hide_info_cols]})
+panel("table", "Radio", [info_table("openhop_repeater_radio_info", [
+    "default_radio", "type", "mode", "tx_mode", "status"])],
+    10, 8, 5, extra={"transformations": [hide_info_cols]})
+panel("table", "Host", [info_table("openhop_system_info", ["os", "kernel", "arch"])],
+      18, 6, 5, extra={"transformations": [hide_info_cols]})
 
 # -- Traffic -------------------------------------------------------------------
 row("Traffic")
@@ -130,6 +187,46 @@ panel("timeseries", "Drops by reason", [target(
     alias="$tag_drop_reason")], 12, 12, extra={"fieldConfig": {"defaults": {"custom": {
         "drawStyle": "bars", "stacking": {"mode": "normal"}, "fillOpacity": 80}},
         "overrides": []}})
+panel("timeseries", "Flood vs direct (per minute)", [
+    target(rate("openhop_repeater_received_flood_packets_total"), "A", alias="received flood"),
+    target(rate("openhop_repeater_received_direct_packets_total"), "B", alias="received direct"),
+    target(rate("openhop_repeater_sent_flood_packets_total"), "C", alias="sent flood"),
+    target(rate("openhop_repeater_sent_direct_packets_total"), "D", alias="sent direct"),
+], 0, 12)
+panel("timeseries", "Duplicates suppressed (per minute)", [
+    target(rate("openhop_repeater_flood_duplicates_total"), "A", alias="flood"),
+    target(rate("openhop_repeater_direct_duplicates_total"), "B", alias="direct"),
+], 12, 12, extra=bars())
+
+# -- Airtime & LBT -------------------------------------------------------------
+row("Airtime & listen-before-talk")
+panel("timeseries", "Airtime used (seconds per minute)", [
+    target(rate("openhop_repeater_airtime_seconds_total"), "A", alias="TX"),
+    target(rate("openhop_repeater_rx_airtime_seconds_total"), "B", alias="RX"),
+], 0, 8, unit="s")
+panel("timeseries", "Duty-cycle budget", [
+    target(mean_series("openhop_repeater_current_airtime_seconds"), "A", alias="used"),
+    target(mean_series("openhop_repeater_max_airtime_seconds"), "B", alias="limit"),
+], 8, 8, unit="s", extra={"fieldConfig": {"defaults": {}, "overrides": [{
+    "matcher": {"id": "byName", "options": "limit"},
+    "properties": [{"id": "custom.lineStyle", "value": {"fill": "dash", "dash": [10, 10]}},
+                   {"id": "color", "value": {"mode": "fixed", "fixedColor": "red"}}]}]}})
+panel("timeseries", "LBT first-attempt success", [target(
+    mean_series("openhop_repeater_lbt_first_attempt_success_rate_percent"), alias="success")],
+    16, 8, unit="percent", extra={"fieldConfig": {"defaults": {"min": 0, "max": 100},
+                                                  "overrides": []}})
+panel("timeseries", "LBT attempts per transmission", [
+    target(mean_series("openhop_repeater_lbt_avg_attempts"), "A", alias="avg"),
+    target(mean_series("openhop_repeater_lbt_median_attempts"), "B", alias="median"),
+    target(mean_series("openhop_repeater_lbt_max_attempts"), "C", alias="max"),
+], 0, 12)
+panel("timeseries", "LBT busy channel / failed TX", [
+    target(mean_series("openhop_repeater_lbt_busy_channel_events"), "A",
+           alias="busy channel events"),
+    target(mean_series("openhop_repeater_lbt_failed_transmissions"), "B",
+           alias="failed transmissions"),
+    target(mean_series("openhop_repeater_lbt_retry_packets"), "C", alias="retried packets"),
+], 12, 12)
 
 # -- RF ------------------------------------------------------------------------
 row("RF")
@@ -171,7 +268,36 @@ panel("geomap", "Node map", [target(
                  "showLegend": False, "style": {"size": {"fixed": 6}}}}]})
 panel("timeseries", "Neighbour link quality (EWMA SNR)", [target(
     mean_series("openhop_repeater_neighbor_link_ewma_snr_db", "peer_hash"),
-    alias="$tag_peer_hash")], 0, 24, 8, unit="dB")
+    alias="$tag_peer_hash")], 0, 12, 8, unit="dB")
+panel("timeseries", "Neighbour link score (EWMA)", [target(
+    mean_series("openhop_repeater_neighbor_link_ewma_score", "peer_hash"),
+    alias="$tag_peer_hash")], 12, 12, 8, extra={"fieldConfig": {"defaults": {"min": 0, "max": 1},
+                                                              "overrides": []}})
+panel("table", "Neighbour links", [
+    link_metric("openhop_repeater_neighbor_link_active", "active", "A"),
+    link_metric("openhop_repeater_neighbor_link_ewma_score", "EWMA score", "B"),
+    link_metric("openhop_repeater_neighbor_link_ewma_snr_db", "EWMA SNR (dB)", "C"),
+    link_metric("openhop_repeater_neighbor_link_ewma_rssi_dbm", "EWMA RSSI (dBm)", "D"),
+    link_metric("openhop_repeater_neighbor_link_last_snr_db", "last SNR (dB)", "E"),
+    link_metric("openhop_repeater_neighbor_link_last_rssi_dbm", "last RSSI (dBm)", "F"),
+    link_metric("openhop_repeater_neighbor_link_sample_count", "samples", "G"),
+    link_metric("openhop_repeater_neighbor_link_age_seconds", "age (s)", "H"),
+], 0, 24, 8, extra={
+    "transformations": [
+        {"id": "merge", "options": {}},
+        {"id": "organize", "options": {"excludeByName": {"Time": True}}},
+        {"id": "sortBy", "options": {"sort": [{"field": "EWMA score", "desc": True}]}},
+    ],
+    "fieldConfig": {"defaults": {}, "overrides": [
+        {"matcher": {"id": "byName", "options": "active"}, "properties": [
+            {"id": "mappings", "value": [{"type": "value", "options": {
+                "0": {"text": "no", "color": "text"}, "1": {"text": "yes", "color": "green"}}}]},
+            {"id": "custom.cellOptions", "value": {"type": "color-text"}}]},
+        {"matcher": {"id": "byName", "options": "EWMA score"}, "properties": [
+            {"id": "custom.cellOptions", "value": {"type": "gauge", "mode": "basic"}},
+            {"id": "min", "value": 0}, {"id": "max", "value": 1}]},
+    ]},
+})
 
 # -- System --------------------------------------------------------------------
 row("System")
@@ -183,6 +309,51 @@ panel("timeseries", "CPU / memory / disk", [
 panel("timeseries", "Temperature", [target(
     mean_series("openhop_system_temperature_celsius", "sensor"), alias="$tag_sensor")],
     12, 12, unit="celsius")
+panel("timeseries", "Load average", [
+    target(mean_series("openhop_system_load1"), "A", alias="1m"),
+    target(mean_series("openhop_system_load5"), "B", alias="5m"),
+    target(mean_series("openhop_system_load15"), "C", alias="15m"),
+], 0, 8)
+panel("timeseries", "Network throughput", [
+    target('SELECT non_negative_derivative(last("value"), 1s) FROM '
+           f'"openhop_system_network_receive_bytes_total" WHERE {R} AND $timeFilter '
+           "GROUP BY time($__interval) fill(none)", "A", alias="receive"),
+    target('SELECT non_negative_derivative(last("value"), 1s) * -1 FROM '
+           f'"openhop_system_network_transmit_bytes_total" WHERE {R} AND $timeFilter '
+           "GROUP BY time($__interval) fill(none)", "B", alias="transmit"),
+], 8, 8, unit="Bps")
+panel("timeseries", "Memory", [
+    target(mean_series("openhop_system_memory_used_bytes"), "A", alias="used"),
+    target(mean_series("openhop_system_memory_available_bytes"), "B", alias="available"),
+    target(mean_series("openhop_system_memory_total_bytes"), "C", alias="total"),
+], 16, 8, unit="bytes")
+
+# -- GPS -----------------------------------------------------------------------
+row("GPS")
+panel("stat", "Fix", [target(last_field("openhop_gps", "fix_valid"))], 0, 4, 4,
+      extra={"fieldConfig": {"defaults": {"mappings": [{"type": "value", "options": {
+          "0": {"text": "NO FIX", "color": "red"}, "1": {"text": "FIX", "color": "green"}}}]},
+          "overrides": []}}, options={**stat_opts, "graphMode": "none"})
+panel("stat", "Satellites used", [target(last_field("openhop_gps", "satellites_used"))],
+      4, 4, 4, options=stat_opts)
+panel("stat", "HDOP", [target(last_field("openhop_gps", "hdop"))], 8, 4, 4,
+      extra={"fieldConfig": {"defaults": {"decimals": 1, "thresholds": {"mode": "absolute",
+          "steps": [{"color": "green", "value": None}, {"color": "yellow", "value": 2},
+                    {"color": "red", "value": 5}]}}, "overrides": []}}, options=stat_opts)
+panel("stat", "Altitude", [target(last_field("openhop_gps", "altitude_m"))], 12, 4, 4,
+      unit="lengthm", options=stat_opts)
+panel("stat", "Fix age", [target(last_field("openhop_gps", "age_seconds"))], 16, 4, 4,
+      unit="s", options=stat_opts)
+panel("stat", "Satellite SNR (avg)", [target(last_field("openhop_gps", "satellite_snr_avg"))],
+      20, 4, 4, unit="dB", options=stat_opts)
+panel("timeseries", "Satellites", [target(
+    'SELECT mean("satellites_used") AS "used", mean("satellites_in_view") AS "in view" '
+    f'FROM "openhop_gps" WHERE {R} AND $timeFilter GROUP BY time($__interval) fill(none)')],
+    0, 12)
+panel("timeseries", "Dilution of precision", [target(
+    'SELECT mean("hdop") AS "HDOP", mean("vdop") AS "VDOP", mean("pdop") AS "PDOP" '
+    f'FROM "openhop_gps" WHERE {R} AND $timeFilter GROUP BY time($__interval) fill(none)')],
+    12, 12)
 
 # -- Packets & logs ------------------------------------------------------------
 row("Packets & logs")
@@ -236,6 +407,16 @@ panel("timeseries", "Stream connections", [target(
     'SELECT last("connected") FROM "openhop_exporter" '
     f'WHERE {R} AND "stream" <> \'writer\' AND $timeFilter '
     'GROUP BY time($__interval), "stream" fill(previous)', alias="$tag_stream")], 16, 8)
+panel("state-timeline", "Repeater API endpoints", [target(
+    f'SELECT last("value") FROM "openhop_repeater_api_endpoint_up" WHERE {R} AND $timeFilter '
+    'GROUP BY time($__interval), "endpoint" fill(previous)', alias="$tag_endpoint")], 0, 16, 10,
+    extra={"fieldConfig": {"defaults": {"mappings": [{"type": "value", "options": {
+        "0": {"text": "down", "color": "red"}, "1": {"text": "up", "color": "green"}}}]},
+        "overrides": []}},
+    options={"showValue": "never", "mergeValues": True, "rowHeight": 0.8})
+panel("timeseries", "API response size", [target(
+    mean_series("openhop_repeater_api_response_bytes"), alias="total")], 16, 8, 10,
+    unit="bytes")
 
 dashboard = {
     "title": "openHop Repeater",

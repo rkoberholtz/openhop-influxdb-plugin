@@ -1,0 +1,9 @@
+{
+  "repeater_url": "http://YOUR-REPEATER:8000",
+  "repeater_api_token": "PASTE-REPEATER-API-TOKEN",
+  "influx_url": "http://localhost:8086",
+  "influx_version": "v2",
+  "influx_org": "openhop",
+  "influx_bucket": "openhop",
+  "influx_token": "openhop-dev-token"
+}

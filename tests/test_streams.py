@@ -1,0 +1,311 @@
+import json
+import threading
+from pathlib import Path
+
+import pytest
+
+from openhop_influxdb_plugin.lineprotocol import encode
+from openhop_influxdb_plugin.repeater_api import RepeaterAPI
+from openhop_influxdb_plugin.spool import Spool
+from openhop_influxdb_plugin.state import PersistentState
+from openhop_influxdb_plugin.status import Status
+from openhop_influxdb_plugin.streams import packets as packets_mod
+from openhop_influxdb_plugin.streams.base import StreamContext
+from openhop_influxdb_plugin.streams.logs import LogStream, iter_sse, log_to_point
+from openhop_influxdb_plugin.streams.metrics import MetricsStream
+from openhop_influxdb_plugin.streams.packets import PacketStream, packet_to_point
+from openhop_influxdb_plugin.streams.snapshots import (
+    SnapshotStream,
+    advert_points,
+    flatten_numeric,
+    generic_points,
+)
+from openhop_influxdb_plugin.writer import InfluxWriter
+
+from .conftest import PACKETS, STATS
+
+
+class CaptureWriter(InfluxWriter):
+    def __init__(self, config):
+        super().__init__(config, Spool(Path("/nonexistent"), 0))
+        self.points = []
+
+    def submit(self, points):
+        points = list(points)
+        self.points.extend(points)
+        return len(points)
+
+    def measurements(self):
+        return {p.measurement for p in self.points}
+
+
+@pytest.fixture
+def ctx(make_config, repeater, tmp_path):
+    def factory(**overrides):
+        cfg = make_config(repeater_url=repeater.url, **overrides)
+        return StreamContext(
+            cfg,
+            RepeaterAPI(cfg),
+            CaptureWriter(cfg),
+            Status(),
+            PersistentState(tmp_path / "state.json"),
+            tmp_path,
+            threading.Event(),
+        )
+
+    return factory
+
+
+def test_metrics_stream_maps_collector_samples(ctx, repeater):
+    c = ctx()
+    assert MetricsStream(c).poll() > 0
+    names = c.writer.measurements()
+    assert "openhop_repeater_up" in names
+    assert "openhop_repeater_neighbors" in names
+    up = next(p for p in c.writer.points if p.measurement == "openhop_repeater_up")
+    assert up.fields == {"value": 1.0}
+    assert all(h.get("X-API-Key") == "secret-token" for _, _, h in repeater.requests)
+
+
+def test_metrics_stream_reports_failure_with_up_zero(ctx, repeater):
+    repeater.token = "other"
+    c = ctx()
+    with pytest.raises(RuntimeError, match="401"):
+        MetricsStream(c).poll()
+    up = next(p for p in c.writer.points if p.measurement == "openhop_repeater_up")
+    assert up.fields == {"value": 0.0}
+
+
+def test_packet_to_point_from_db_row():
+    point = packet_to_point(PACKETS[0], include_payload=False, include_raw=False)
+    assert point.measurement == "openhop_packet"
+    assert point.tags == {
+        "type": "4",
+        "type_name": "ADVERT",
+        "route": "1",
+        "route_name": "FLOOD",
+        "transmitted": "true",
+        "is_duplicate": "false",
+        "dropped": "false",
+    }
+    assert point.fields["rssi"] == -95.0 and point.fields["hop_count"] == 2.0
+    assert point.fields["original_path"] == "aa,bb"
+    assert "payload" not in point.fields
+    assert (
+        packet_to_point(PACKETS[0], include_payload=True, include_raw=False).fields["payload"]
+        == "00ff"
+    )
+
+
+def test_packet_ws_record_and_db_row_share_series_and_time():
+    ws_record = dict(PACKETS[1], transmitted=False, is_duplicate=True, airtime_ms=12.5)
+    ws_record.pop("id")
+    a = packet_to_point(ws_record, include_payload=False, include_raw=False)
+    b = packet_to_point(PACKETS[1], include_payload=False, include_raw=False)
+    assert a.tags == b.tags and a.time_ns == b.time_ns
+    assert a.tags["drop_reason"] == "duplicate"
+
+
+def test_packet_backfill_uses_initial_window_then_cursor(ctx, repeater):
+    c = ctx(initial_backfill_hours=1)
+    stream = PacketStream(c)
+    assert stream.backfill() == 2
+    assert {p.fields["packet_hash"] for p in c.writer.points} == {"cafef00d", "deadbeef"}
+    assert stream.last_ts == PACKETS[0]["timestamp"]
+    c.writer.points.clear()
+    assert stream.backfill() == 1  # only rows >= cursor (the newest is re-sent idempotently)
+
+
+def test_interrupted_backfill_does_not_advance_cursor(ctx, monkeypatch):
+    c = ctx(initial_backfill_hours=1)
+    stream = PacketStream(c)
+    monkeypatch.setattr(packets_mod, "BACKFILL_PAGE", 1)
+    calls = []
+    real_get = c.api.get
+
+    def flaky_get(path, params=None):
+        calls.append(params["offset"])
+        if len(calls) == 2:
+            raise RuntimeError("connection reset")
+        return real_get(path, params)
+
+    monkeypatch.setattr(c.api, "get", flaky_get)
+    with pytest.raises(RuntimeError):
+        stream.backfill()
+    assert stream.last_ts is None
+    assert c.state.get("packets_last_timestamp") is None
+
+
+def test_backfill_waits_for_writer_queue(ctx, monkeypatch):
+    c = ctx(initial_backfill_hours=1)
+    stream = PacketStream(c)
+    queued = [c.writer.max_queue, c.writer.max_queue, 0]
+    monkeypatch.setattr(c.writer, "queued", lambda: queued.pop(0) if queued else 0)
+    assert stream.backfill() == 2
+    assert queued == []
+
+
+def test_immediate_websocket_close_hints_at_token(ctx, monkeypatch):
+    c = ctx(initial_backfill_hours=0)
+    fake = FakeWS([], threading.Event())
+    monkeypatch.setattr(packets_mod.websocket, "create_connection", lambda *a, **k: fake)
+    with pytest.raises(RuntimeError, match="check repeater_api_token"):
+        PacketStream(c).run_once()
+
+
+class FakeWS:
+    def __init__(self, messages, stop):
+        self.messages = list(messages)
+        self.sent = []
+        self.stop = stop
+        self.sock = None
+
+    def settimeout(self, _):
+        pass
+
+    def recv(self):
+        if not self.messages:
+            self.stop.set()
+            raise packets_mod.websocket.WebSocketConnectionClosedException()
+        return self.messages.pop(0)
+
+    def send(self, data):
+        self.sent.append(data)
+
+    def close(self):
+        pass
+
+
+def test_packet_stream_websocket(ctx, monkeypatch):
+    c = ctx(initial_backfill_hours=0)
+    live = dict(PACKETS[0], id=None, timestamp=PACKETS[0]["timestamp"] + 100)
+    msgs = [
+        json.dumps({"type": "ping"}),
+        json.dumps({"type": "stats", "data": {}}),
+        json.dumps({"type": "packet", "data": live}),
+    ]
+    fake = FakeWS(msgs, c.stop)
+    seen = {}
+
+    def create_connection(url, header, timeout, sslopt):
+        seen.update(url=url, header=header)
+        return fake
+
+    monkeypatch.setattr(packets_mod.websocket, "create_connection", create_connection)
+    stream = PacketStream(c)
+    stream.run_once()
+    assert seen["url"].startswith("ws://127.0.0.1:") and seen["url"].endswith("/ws/packets")
+    assert seen["header"] == ["X-API-Key: secret-token"]
+    assert fake.sent == ['{"type": "pong"}']
+    assert len(c.writer.points) == 1
+    assert c.state.get("packets_last_timestamp") == live["timestamp"]
+
+
+def test_iter_sse_parsing():
+    lines = [
+        "event: connected",
+        'data: {"latest_id": 5}',
+        "",
+        ": comment",
+        "event: log",
+        "id: 6",
+        'data: {"a":',
+        "data: 1}",
+        "",
+    ]
+    assert list(iter_sse(iter(lines))) == [
+        ("connected", None, '{"latest_id": 5}'),
+        ("log", "6", '{"a":\n1}'),
+    ]
+
+
+def test_log_to_point_levels_and_unique_time():
+    entry = {
+        "id": 1001,
+        "timestamp": "2026-10-02T10:00:00.000001",
+        "level": "INFO",
+        "logger": "Engine",
+        "message": "hello",
+    }
+    p = log_to_point(entry, 20)
+    assert p.tags == {"level": "INFO", "logger": "Engine"}
+    assert p.fields["message"] == "hello"
+    assert p.time_ns % 1000 == 1
+    assert log_to_point(dict(entry, level="DEBUG"), 20) is None
+
+
+class FakeSSE:
+    def __init__(self, lines):
+        self.lines = lines
+
+    def iter_lines(self, decode_unicode):
+        return iter(self.lines)
+
+    def close(self):
+        pass
+
+
+def test_log_stream_resets_cursor_after_repeater_restart(ctx, monkeypatch):
+    c = ctx()
+    stream = LogStream(c)
+    stream.cursor = 500
+    entry = {
+        "id": 3,
+        "timestamp": "2026-10-02T10:00:00",
+        "level": "WARNING",
+        "logger": "x",
+        "message": "m",
+    }
+    lines = [
+        "event: connected",
+        'data: {"latest_id": 3}',
+        "",
+        "event: log",
+        "id: 3",
+        "data: " + json.dumps({"type": "log", "entry": entry}),
+        "",
+    ]
+    requested = {}
+
+    def stream_fn(path, headers, read_timeout):
+        requested.update(path=path, headers=headers)
+        return FakeSSE(lines)
+
+    monkeypatch.setattr(c.api, "stream", stream_fn)
+    with pytest.raises(RuntimeError, match="ended"):
+        stream.run_once()
+    assert requested["headers"] == {"Last-Event-ID": "500"}
+    assert stream.cursor == 3
+    assert [p.fields["message"] for p in c.writer.points] == ["m"]
+
+
+def test_snapshot_stream(ctx):
+    c = ctx()
+    assert SnapshotStream(c).poll() > 0
+    names = c.writer.measurements()
+    assert {"openhop_advert", "openhop_gps", "openhop_db"} <= names
+    gps = next(p for p in c.writer.points if p.measurement == "openhop_gps")
+    assert gps.fields["latitude"] == 40.0 and gps.fields["fix_valid"] == 1.0
+    db = next(p for p in c.writer.points if p.measurement == "openhop_db")
+    assert db.fields == {"packets": 2.0, "size_bytes": 4096.0}
+
+
+def test_locations_can_be_disabled():
+    points = advert_points(STATS["neighbors"], 1, include_locations=False)
+    assert "latitude" not in points[0].fields
+    assert points[0].tags["pubkey"] == "ab12cd34"
+    assert points[0].fields["node_name"] == "Alice"
+
+
+def test_flatten_and_generic_list():
+    assert flatten_numeric({"a": 1, "b": {"c": True, "s": "x"}, "l": [1, 2]}) == {
+        "a": 1.0,
+        "b_c": 1.0,
+        "l_count": 2.0,
+    }
+    points = generic_points("rooms", [{"name": "General", "clients": 3}, "junk"], 7)
+    assert [(p.tags, p.fields) for p in points] == [
+        ({"item": "General"}, {"clients": 3.0}),
+        ({"item": "_all"}, {"items": 2.0}),
+    ]
+    assert encode(points[0]) == "openhop_rooms,item=General clients=3.0 7"

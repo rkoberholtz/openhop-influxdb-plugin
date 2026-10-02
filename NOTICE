@@ -1,0 +1,6 @@
+openhop-influxdb-plugin
+
+This product includes software from openhop-prometheus-plugin
+(https://github.com/openhop-dev/openhop-prometheus-plugin), MIT licensed,
+Copyright (c) 2026 openHop Prometheus Plugin contributors.
+See src/openhop_influxdb_plugin/vendor/prometheus_collectors/.

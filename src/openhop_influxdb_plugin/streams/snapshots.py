@@ -1,0 +1,198 @@
+from __future__ import annotations
+
+import time
+from typing import Any
+
+from ..lineprotocol import Point, now_ns
+from ..repeater_api import RepeaterAPIError
+from .base import PollingWorker, StreamContext
+
+# (measurement suffix, path, params). Numeric leaves are flattened generically so
+# shape changes in the Repeater never break the plugin; string values are skipped,
+# which also keeps any secrets in these payloads out of InfluxDB.
+GENERIC_ENDPOINTS: tuple[tuple[str, str, dict[str, Any] | None], ...] = (
+    ("identities", "/api/identities", None),
+    ("acl", "/api/acl_stats", None),
+    ("rooms", "/api/room_stats", None),
+    ("db", "/api/db_stats", None),
+    ("mqtt", "/api/mqtt_status", None),
+    ("crc_errors", "/api/crc_error_count", {"hours": 24}),
+    ("advert_rate_limit", "/api/advert_rate_limit_stats", None),
+)
+
+MAX_FIELDS = 300
+MAX_DEPTH = 5
+ITEM_NAME_KEYS = ("name", "room_name", "identity_name", "node_name", "id", "hash")
+
+
+def flatten_numeric(value: Any, prefix: str = "", depth: int = 0) -> dict[str, float]:
+    out: dict[str, float] = {}
+    if depth > MAX_DEPTH:
+        return out
+    if isinstance(value, bool):
+        out[prefix or "value"] = 1.0 if value else 0.0
+    elif isinstance(value, (int, float)):
+        out[prefix or "value"] = float(value)
+    elif isinstance(value, dict):
+        for key, child in value.items():
+            name = f"{prefix}_{key}" if prefix else str(key)
+            out.update(flatten_numeric(child, name, depth + 1))
+            if len(out) >= MAX_FIELDS:
+                break
+    elif isinstance(value, list):
+        out[f"{prefix}_count" if prefix else "count"] = float(len(value))
+    return dict(list(out.items())[:MAX_FIELDS])
+
+
+def _item_name(item: dict[str, Any], index: int) -> str:
+    for key in ITEM_NAME_KEYS:
+        value = item.get(key)
+        if isinstance(value, (str, int)) and str(value).strip():
+            return str(value).strip()
+    return str(index)
+
+
+def generic_points(suffix: str, data: Any, ts: int) -> list[Point]:
+    measurement = f"openhop_{suffix}"
+    if isinstance(data, list):
+        points = []
+        for index, item in enumerate(data):
+            if isinstance(item, dict):
+                fields = flatten_numeric(item)
+                if fields:
+                    points.append(Point(measurement, fields, {"item": _item_name(item, index)}, ts))
+        points.append(Point(measurement, {"items": float(len(data))}, {"item": "_all"}, ts))
+        return points
+    fields = flatten_numeric(data)
+    return [Point(measurement, fields, {}, ts)] if fields else []
+
+
+def _num(value: Any) -> float | None:
+    if isinstance(value, bool):
+        return 1.0 if value else 0.0
+    if isinstance(value, (int, float)):
+        return float(value)
+    return None
+
+
+def advert_points(neighbors: Any, ts: int, *, include_locations: bool) -> list[Point]:
+    """Latest advert per node, from /api/stats ``neighbors`` (keyed by pubkey)."""
+    if not isinstance(neighbors, dict):
+        return []
+    now = time.time()
+    points = []
+    for pubkey, info in neighbors.items():
+        if not isinstance(info, dict):
+            continue
+        fields: dict[str, Any] = {}
+        for key in ("route_type", "first_seen", "last_seen", "rssi", "snr", "advert_count"):
+            number = _num(info.get(key))
+            if number is not None:
+                fields[key] = number
+        if "last_seen" in fields:
+            fields["last_seen_age_seconds"] = max(0.0, now - fields["last_seen"])
+        if include_locations:
+            lat, lon = _num(info.get("latitude")), _num(info.get("longitude"))
+            if lat is not None and lon is not None and not (lat == 0.0 and lon == 0.0):
+                fields["latitude"] = lat
+                fields["longitude"] = lon
+        if isinstance(info.get("node_name"), str) and info["node_name"]:
+            fields["node_name"] = info["node_name"]
+        tags = {
+            "pubkey": str(pubkey),
+            "contact_type": str(info.get("contact_type") or "unknown"),
+            "is_repeater": "true" if info.get("is_repeater") else "false",
+            "zero_hop": "true" if info.get("zero_hop") else "false",
+        }
+        points.append(Point("openhop_advert", fields, tags, ts))
+    return points
+
+
+def gps_point(gps: Any, ts: int, *, include_locations: bool) -> Point | None:
+    if not isinstance(gps, dict):
+        return None
+
+    def section(name: str) -> dict[str, Any]:
+        value = gps.get(name)
+        return value if isinstance(value, dict) else {}
+
+    status, fix, position = section("status"), section("fix"), section("position")
+    motion, accuracy, satellites = section("motion"), section("accuracy"), section("satellites")
+    snr = satellites.get("snr") if isinstance(satellites.get("snr"), dict) else {}
+    candidates = {
+        "enabled": gps.get("enabled"),
+        "running": gps.get("running"),
+        "fix_valid": status.get("fix_valid") if "fix_valid" in status else fix.get("valid"),
+        "stale": status.get("stale"),
+        "age_seconds": status.get("age_seconds"),
+        "fix_quality": fix.get("quality"),
+        "fix_type": fix.get("gsa_fix_type"),
+        "speed_kmh": motion.get("speed_kmh"),
+        "course_degrees": motion.get("course_degrees"),
+        "hdop": accuracy.get("hdop"),
+        "pdop": accuracy.get("pdop"),
+        "vdop": accuracy.get("vdop"),
+        "satellites_used": satellites.get("used_count"),
+        "satellites_in_view": satellites.get("in_view_count"),
+        "satellite_snr_avg": snr.get("avg"),
+        "satellite_snr_max": snr.get("max"),
+    }
+    if include_locations:
+        candidates.update(
+            latitude=position.get("latitude"),
+            longitude=position.get("longitude"),
+            altitude_m=position.get("altitude_m"),
+        )
+    fields = {k: n for k, v in candidates.items() if (n := _num(v)) is not None}
+    if not fields:
+        return None
+    tags = {"state": str(status.get("state") or "unknown")}
+    return Point("openhop_gps", fields, tags, ts)
+
+
+class SnapshotStream(PollingWorker):
+    """Periodic inventory: node adverts, GPS and assorted status endpoints."""
+
+    stream_name = "snapshots"
+
+    def __init__(self, ctx: StreamContext):
+        super().__init__(ctx)
+        self.interval_seconds = ctx.config.snapshot_interval_seconds
+
+    def poll(self) -> int:
+        api, cfg = self.ctx.api, self.ctx.config
+        ts = now_ns()
+        points: list[Point] = []
+        errors: list[str] = []
+
+        try:
+            stats = api.get_raw("/api/stats")
+            if isinstance(stats, dict):
+                points.extend(
+                    advert_points(
+                        stats.get("neighbors"), ts, include_locations=cfg.include_locations
+                    )
+                )
+        except RepeaterAPIError as exc:
+            errors.append(str(exc))
+
+        try:
+            point = gps_point(api.get("/api/gps"), ts, include_locations=cfg.include_locations)
+            if point:
+                points.append(point)
+        except RepeaterAPIError as exc:
+            errors.append(str(exc))
+
+        for suffix, path, params in GENERIC_ENDPOINTS:
+            try:
+                points.extend(generic_points(suffix, api.get(path, params), ts))
+            except RepeaterAPIError as exc:
+                # Optional endpoints vary by Repeater version/config; log quietly.
+                self.log.debug("snapshot %s skipped: %s", path, exc)
+
+        count = self.ctx.writer.submit(points)
+        if errors and not points:
+            raise RuntimeError("; ".join(errors))
+        for message in errors:
+            self.log.warning("snapshot: %s", message)
+        return count

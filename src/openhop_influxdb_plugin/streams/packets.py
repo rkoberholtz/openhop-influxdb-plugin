@@ -3,12 +3,13 @@ from __future__ import annotations
 import json
 import socket
 import time
+from collections.abc import Iterator
 from typing import Any
 
 import websocket
 
 from ..lineprotocol import Point, seconds_to_ns
-from .base import StreamContext, StreamWorker
+from .base import StreamContext, StreamWorker, wait_for_writer, window_start
 
 # MeshCore payload / route type names (openhop_core.protocol constants).
 PAYLOAD_TYPES = {
@@ -51,7 +52,6 @@ STRING_FIELDS = (
 )
 
 BACKFILL_PAGE = 5000
-BACKFILL_MAX_ROWS = 200_000
 RECV_TIMEOUT = 75.0  # server pings every ~30 s; silence beyond this means a dead link
 STATE_KEY = "packets_last_timestamp"
 
@@ -144,6 +144,43 @@ def packet_to_point(
     )
 
 
+def _fmt_ts(ts: float) -> str:
+    return "the beginning" if ts <= 0 else time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(ts))
+
+
+def iter_packet_pages(ctx: StreamContext, since: float) -> Iterator[list[dict[str, Any]]]:
+    """Yield pages of stored packets with timestamp >= since, newest first.
+
+    Pages are keyed on timestamp (end_timestamp = oldest row of the previous
+    page) rather than a growing OFFSET, which stays fast on large tables thanks
+    to the Repeater's packets.timestamp index. Boundary rows can repeat; that is
+    harmless because rewriting a packet point is idempotent.
+    """
+    end: float | None = None
+    offset = 0
+    while not ctx.stop.is_set():
+        wait_for_writer(ctx)
+        params: dict[str, Any] = {
+            "limit": BACKFILL_PAGE,
+            "offset": offset,
+            "start_timestamp": since,
+        }
+        if end is not None:
+            params["end_timestamp"] = end
+        page = ctx.api.get("/api/bulk_packets", params)
+        rows = [r for r in page if isinstance(r, dict)] if isinstance(page, list) else []
+        if not rows:
+            return
+        yield rows
+        if len(page) < BACKFILL_PAGE:
+            return
+        oldest = min(float(r.get("timestamp") or 0) for r in rows)
+        if end is not None and oldest >= end:
+            offset += BACKFILL_PAGE  # a whole page shares one timestamp; step past it
+        else:
+            end, offset = oldest, 0
+
+
 class PacketStream(StreamWorker):
     """Live packets from /ws/packets, with REST backfill of any gap on (re)connect."""
 
@@ -189,46 +226,37 @@ class PacketStream(StreamWorker):
             self.ctx.state.save()
             self._last_saved = time.monotonic()
 
-    def _wait_for_writer(self) -> None:
-        """Backpressure: never let a large backfill overflow the writer queue."""
-        limit = self.ctx.writer.max_queue // 2
-        while self.ctx.writer.queued() > limit and not self.ctx.stop.is_set():
-            self.ctx.stop.wait(0.2)
+    def backfill(self, since: float | None = None) -> int:
+        """Import stored packets from /api/bulk_packets.
 
-    def backfill(self) -> int:
-        """Fetch packets newer than the last one shipped (or the initial window)."""
-        if self.last_ts is not None:
-            start = self.last_ts
-        elif self.ctx.config.initial_backfill_hours > 0:
-            start = time.time() - self.ctx.config.initial_backfill_hours * 3600
-        else:
-            return 0
-        total = 0
-        offset = 0
-        newest = 0.0
-        # Pages arrive newest-first. Write order does not matter to InfluxDB, so
-        # stream each page straight through; only advance the resume cursor once
-        # the whole window is shipped, so an interrupted backfill is redone.
-        while offset < BACKFILL_MAX_ROWS and not self.ctx.stop.is_set():
-            self._wait_for_writer()
-            page = self.ctx.api.get(
-                "/api/bulk_packets",
-                {"limit": BACKFILL_PAGE, "offset": offset, "start_timestamp": start},
+        With ``since`` None this resumes from the persisted cursor (or, on first
+        start, from ``initial_backfill_hours``) and advances the cursor once the
+        whole window has shipped, so an interrupted import is redone. An explicit
+        ``since`` is a manual re-import and leaves the cursor alone.
+        """
+        manual = since is not None
+        if not manual:
+            since = (
+                self.last_ts
+                if self.last_ts is not None
+                else window_start(self.ctx.config.initial_backfill_hours, time.time())
             )
-            if not isinstance(page, list) or not page:
-                break
-            count, page_newest = self._emit([r for r in page if isinstance(r, dict)], advance=False)
+            if since is None:
+                return 0
+        total = 0
+        newest = 0.0
+        for page in iter_packet_pages(self.ctx, since):
+            count, page_newest = self._emit(page, advance=False)
             total += count
             newest = max(newest, page_newest)
-            if len(page) < BACKFILL_PAGE:
-                break
-            offset += BACKFILL_PAGE
+            if total and total % 50_000 < len(page):
+                self.log.info("Packet import: %d packets so far", total)
         if self.ctx.stop.is_set():
             return total
-        if newest:
+        if newest and not manual:
             self._advance(newest)
         if total:
-            self.log.info("Backfilled %d packets since %.3f", total, start)
+            self.log.info("Imported %d stored packets since %s", total, _fmt_ts(since))
             self.ctx.status.ok(self.stream_name, total)
         return total
 

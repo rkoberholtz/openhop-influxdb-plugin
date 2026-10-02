@@ -11,13 +11,14 @@ import time
 from pathlib import Path
 
 from . import __version__
-from .config import ConfigError, PluginConfig, load_config
+from .config import ConfigError, PluginConfig, load_config, parse_hours
 from .lineprotocol import Point, now_ns
 from .repeater_api import RepeaterAPI, RepeaterAPIError, resolve_repeater_tag
 from .spool import Spool
 from .state import PersistentState
 from .status import Status, write_runtime_json
 from .streams.base import StreamContext, StreamWorker
+from .streams.history import BackfillRequestWorker, HistoryStream, run_backfill
 from .streams.logs import LogStream
 from .streams.metrics import MetricsStream
 from .streams.packets import PacketStream
@@ -49,6 +50,13 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
         "--once",
         action="store_true",
         help="collect metrics + snapshots once (and backfill packets), flush, and exit",
+    )
+    parser.add_argument(
+        "--backfill",
+        nargs="?",
+        const="all",
+        metavar="HOURS|all",
+        help="import all stored Repeater history (or the last HOURS), flush, and exit",
     )
     parser.add_argument(
         "--dry-run",
@@ -134,6 +142,8 @@ def build_streams(ctx: StreamContext, *, once: bool) -> list[StreamWorker]:
         streams.append(MetricsStream(ctx))
     if cfg.stream_snapshots:
         streams.append(SnapshotStream(ctx))
+    if cfg.stream_history:
+        streams.append(HistoryStream(ctx))
     if not once:
         if cfg.stream_packets:
             streams.append(PacketStream(ctx))
@@ -158,6 +168,12 @@ def run_once(ctx: StreamContext) -> int:
         except Exception as exc:
             failures += 1
             logger.error("snapshots: %s", exc)
+    if cfg.stream_history:
+        try:
+            total += HistoryStream(ctx).poll()
+        except Exception as exc:
+            failures += 1
+            logger.error("history: %s", exc)
     if cfg.stream_packets:
         try:
             total += PacketStream(ctx).backfill()
@@ -212,7 +228,10 @@ def main(argv: list[str] | None = None) -> int:
     api = RepeaterAPI(config)
     spool = Spool(data_dir / "spool", config.spool_max_mb * 1024 * 1024)
     writer = InfluxWriter(config, spool, dry_run=args.dry_run)
-    state = PersistentState(data_dir / "state-influxdb.json", readonly=args.dry_run)
+    # Dry runs ship nothing and manual backfills leave cursors to the service.
+    state = PersistentState(
+        data_dir / "state-influxdb.json", readonly=args.dry_run or args.backfill is not None
+    )
     ctx = StreamContext(config, api, writer, status, state, data_dir, stop)
 
     status.message = "waiting for Repeater API"
@@ -220,6 +239,20 @@ def main(argv: list[str] | None = None) -> int:
     writer.default_tags = {"repeater": tag}
     status.repeater_tag = tag
     logger.info("Tagging all points with repeater=%s", tag)
+
+    if args.backfill is not None:
+        try:
+            hours = parse_hours(args.backfill, "--backfill")
+        except ConfigError as exc:
+            print(exc, file=sys.stderr)
+            return 2
+        writer.start()
+        counts = run_backfill(ctx, hours, logger)
+        writer.close(timeout=config.request_timeout_seconds + 30)
+        failed = [name for name, count in counts.items() if count < 0]
+        if writer.stats()["spool_files"]:
+            logger.warning("Some data could not be written yet and is spooled for the service")
+        return 1 if failed or stop.is_set() else 0
 
     if args.once:
         writer.start()
@@ -230,6 +263,9 @@ def main(argv: list[str] | None = None) -> int:
 
     writer.start()
     streams = build_streams(ctx, once=False)
+    if BackfillRequestWorker.pending(ctx):
+        logger.info("backfill_request_id %r is new; importing history", config.backfill_request_id)
+        streams.append(BackfillRequestWorker(ctx, logger))
     for stream in streams:
         stream.start()
     status.message = "running"

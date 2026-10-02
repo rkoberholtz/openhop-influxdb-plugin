@@ -10,7 +10,9 @@ from .config import PluginConfig
 
 
 class RepeaterAPIError(RuntimeError):
-    pass
+    def __init__(self, message: str, status: int | None = None):
+        super().__init__(message)
+        self.status = status
 
 
 class RepeaterAPI:
@@ -48,10 +50,13 @@ class RepeaterAPI:
             raise RepeaterAPIError(f"GET {path} failed: {exc}") from exc
         if response.status_code == 401:
             raise RepeaterAPIError(
-                f"GET {path} returned HTTP 401; set repeater_api_token to a valid API token"
+                f"GET {path} returned HTTP 401; set repeater_api_token to a valid API token",
+                401,
             )
         if response.status_code >= 400:
-            raise RepeaterAPIError(f"GET {path} returned HTTP {response.status_code}")
+            raise RepeaterAPIError(
+                f"GET {path} returned HTTP {response.status_code}", response.status_code
+            )
         try:
             return response.json()
         except ValueError as exc:

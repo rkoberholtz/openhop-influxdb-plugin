@@ -26,10 +26,13 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "stream_packets": True,
     "stream_logs": True,
     "stream_snapshots": True,
+    "stream_history": True,
     "metrics_interval_seconds": 30,
     "snapshot_interval_seconds": 300,
     "request_timeout_seconds": 10,
-    "initial_backfill_hours": 24,
+    "initial_backfill_hours": "all",
+    "backfill_hours": "all",
+    "backfill_request_id": "",
     "log_min_level": "INFO",
     "include_payload": False,
     "include_raw_packet": False,
@@ -71,11 +74,14 @@ class PluginConfig:
     stream_packets: bool
     stream_logs: bool
     stream_snapshots: bool
+    stream_history: bool
 
     metrics_interval_seconds: int
     snapshot_interval_seconds: int
     request_timeout_seconds: float
-    initial_backfill_hours: int
+    initial_backfill_hours: int | None  # None = everything the Repeater still has
+    backfill_hours: int | None
+    backfill_request_id: str
     log_min_level: str
 
     include_payload: bool
@@ -144,6 +150,21 @@ def _float(value: Any, name: str, low: float, high: float) -> float:
     return number
 
 
+MAX_BACKFILL_HOURS = 24 * 3650
+
+
+def parse_hours(value: Any, name: str = "hours") -> int | None:
+    """Hours of history to import: an integer, or "all" (returned as None)."""
+    if isinstance(value, str) and value.strip().lower() == "all":
+        return None
+    if isinstance(value, bool):
+        raise ConfigError(f'{name} must be a number of hours or "all"')
+    try:
+        return _int(value, name, 0, MAX_BACKFILL_HOURS)
+    except ConfigError as exc:
+        raise ConfigError(f'{name} must be 0-{MAX_BACKFILL_HOURS} hours or "all"') from exc
+
+
 def _str(value: Any) -> str:
     return str(value if value is not None else "").strip()
 
@@ -186,6 +207,7 @@ def parse_config(raw: dict[str, Any]) -> PluginConfig:
         stream_packets=_bool(cfg["stream_packets"], "stream_packets"),
         stream_logs=_bool(cfg["stream_logs"], "stream_logs"),
         stream_snapshots=_bool(cfg["stream_snapshots"], "stream_snapshots"),
+        stream_history=_bool(cfg["stream_history"], "stream_history"),
         metrics_interval_seconds=_int(
             cfg["metrics_interval_seconds"], "metrics_interval_seconds", 5, 3600
         ),
@@ -195,9 +217,9 @@ def parse_config(raw: dict[str, Any]) -> PluginConfig:
         request_timeout_seconds=_float(
             cfg["request_timeout_seconds"], "request_timeout_seconds", 1, 120
         ),
-        initial_backfill_hours=_int(
-            cfg["initial_backfill_hours"], "initial_backfill_hours", 0, 24 * 90
-        ),
+        initial_backfill_hours=parse_hours(cfg["initial_backfill_hours"], "initial_backfill_hours"),
+        backfill_hours=parse_hours(cfg["backfill_hours"], "backfill_hours"),
+        backfill_request_id=_str(cfg["backfill_request_id"]),
         log_min_level=level,
         include_payload=_bool(cfg["include_payload"], "include_payload"),
         include_raw_packet=_bool(cfg["include_raw_packet"], "include_raw_packet"),

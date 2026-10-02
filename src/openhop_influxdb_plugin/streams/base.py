@@ -78,3 +78,19 @@ class PollingWorker(StreamWorker):
 
     def poll(self) -> int:
         raise NotImplementedError
+
+
+def wait_for_writer(ctx: StreamContext) -> None:
+    """Backpressure for bulk imports: never let them overflow the writer queue."""
+    limit = ctx.writer.max_queue // 2
+    while ctx.writer.queued() > limit and not ctx.stop.is_set():
+        ctx.stop.wait(0.2)
+
+
+def window_start(hours: int | None, now: float) -> float | None:
+    """Start of an import window: None hours means everything (0.0); 0 means no import."""
+    if hours is None:
+        return 0.0
+    if hours <= 0:
+        return None
+    return now - hours * 3600

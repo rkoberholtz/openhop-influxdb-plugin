@@ -197,6 +197,32 @@ panel("table", "Repeater log", [target(
     fmt="table")], 0, 24, 12)
 
 # -- Exporter ------------------------------------------------------------------
+row("History (imported from the Repeater, continued live)")
+panel("timeseries", "Long-term traffic (RRD, packets/min)", [target(
+    'SELECT mean("rx_count_per_second") * 60 AS "received", '
+    'mean("tx_count_per_second") * 60 AS "transmitted", '
+    'mean("drop_count_per_second") * 60 AS "dropped" '
+    f'FROM "openhop_rrd" WHERE {R} AND $timeFilter GROUP BY time($__interval) fill(none)')],
+    0, 12)
+panel("timeseries", "Long-term RF (RRD)", [target(
+    'SELECT mean("avg_rssi") AS "avg RSSI (dBm)", mean("avg_snr") AS "avg SNR (dB)" '
+    f'FROM "openhop_rrd" WHERE {R} AND $timeFilter GROUP BY time($__interval) fill(none)')],
+    12, 12)
+panel("timeseries", "Noise floor samples", [target(
+    'SELECT mean("noise_floor_dbm") AS "noise floor" FROM "openhop_noise_floor" '
+    f"WHERE {R} AND $timeFilter GROUP BY time($__interval) fill(none)")], 0, 8, unit="dBm")
+panel("timeseries", "Adverts received by contact type", [target(
+    f'SELECT count("last_seen") FROM "openhop_advert_received" WHERE {R} AND $timeFilter '
+    'GROUP BY time($__interval), "contact_type" fill(0)', alias="$tag_contact_type")],
+    8, 8, extra={"fieldConfig": {"defaults": {"custom": {
+        "drawStyle": "bars", "stacking": {"mode": "normal"}, "fillOpacity": 80}},
+        "overrides": []}})
+panel("timeseries", "CRC errors", [target(
+    f'SELECT sum("count") FROM "openhop_crc_error" WHERE {R} AND $timeFilter '
+    "GROUP BY time($__interval) fill(0)", alias="CRC errors")], 16, 8,
+    extra={"fieldConfig": {"defaults": {"custom": {"drawStyle": "bars", "fillOpacity": 80}},
+                           "overrides": []}})
+
 row("Exporter health")
 panel("timeseries", "Lines written per minute", [target(
     'SELECT non_negative_derivative(last("lines_written"), 1m) FROM "openhop_exporter" '

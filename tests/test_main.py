@@ -87,7 +87,7 @@ def test_service_runs_writes_and_stops_within_budget(tmp_path, repeater, influx)
             time.sleep(0.1)
         runtime = json.loads((tmp_path / "runtime.json").read_text())
         assert runtime["repeater_tag"] == "hilltop-rpt"
-        assert set(runtime["streams"]) == {"metrics", "snapshots", "packets", "logs"}
+        assert set(runtime["streams"]) == {"metrics", "snapshots", "history", "packets", "logs"}
     finally:
         started = time.time()
         proc.send_signal(signal.SIGTERM)

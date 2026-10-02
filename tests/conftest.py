@@ -74,10 +74,74 @@ PACKETS = [
 ]
 
 
+DAY = 86400
+
+# History older than the 24 h default window, to prove "all" reaches it.
+ADVERTS = [
+    {
+        "timestamp": NOW - 20 * DAY,
+        "pubkey": "ab12cd34",
+        "node_name": "Alice",
+        "is_repeater": 0,
+        "route_type": 1,
+        "contact_type": "Chat Node",
+        "latitude": 40.1,
+        "longitude": -75.2,
+        "first_seen": NOW - 20 * DAY,
+        "last_seen": NOW - 20 * DAY,
+        "rssi": -91,
+        "snr": 6.0,
+        "advert_count": 1,
+        "is_new_neighbor": 1,
+        "zero_hop": 1,
+    },
+    {
+        "timestamp": NOW - 2 * DAY,
+        "pubkey": "ab12cd34",
+        "node_name": "Alice",
+        "is_repeater": 0,
+        "route_type": 1,
+        "contact_type": "Chat Node",
+        "latitude": 40.1,
+        "longitude": -75.2,
+        "first_seen": NOW - 20 * DAY,
+        "last_seen": NOW - 2 * DAY,
+        "rssi": -88,
+        "snr": 7.0,
+        "advert_count": 2,
+        "is_new_neighbor": 0,
+        "zero_hop": 1,
+    },
+]
+NOISE = [{"timestamp": NOW - h * 3600, "noise_floor_dbm": -110.0 - h % 3} for h in range(0, 600)]
+CRC = [{"timestamp": NOW - 10 * DAY, "count": 1}, {"timestamp": NOW - 60, "count": 2}]
+
+
+def rrd_payload(start: int, end: int) -> dict:
+    """Mimic rrdtool fetch: the finest archive that covers [start, end]."""
+    age = NOW - start
+    step = 60 if age <= 7 * DAY + 60 else 300 if age <= 30 * DAY + 300 else 3600
+    stamps = list(range(start - start % step + step, end, step))[:50]
+    return {
+        "start_time": start,
+        "end_time": end,
+        "step": step,
+        "timestamps": stamps,
+        "metrics": {
+            "rx_count": [0.5] * len(stamps),
+            "avg_rssi": [-95.0] * (len(stamps) - 1) + [None],
+        },
+        "packet_types": {"type_4": [0.1] * len(stamps)},
+        "data_source": "rrd",
+    }
+
+
 class FakeRepeater:
     def __init__(self):
         self.requests: list[tuple[str, dict, dict]] = []
         self.token = "secret-token"
+        self.packets = list(PACKETS)
+        self.rrd_source = "rrd"
         outer = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -107,9 +171,37 @@ class FakeRepeater:
                     )
                 if parts.path == "/api/bulk_packets":
                     start = float(query.get("start_timestamp", 0))
-                    rows = [p for p in PACKETS if p["timestamp"] >= start]
-                    offset = int(query.get("offset", 0))
-                    return self._json(200, {"success": True, "data": rows[offset:]})
+                    end = float(query.get("end_timestamp", 1e12))
+                    rows = sorted(
+                        (p for p in outer.packets if start <= p["timestamp"] <= end),
+                        key=lambda p: p["timestamp"],
+                        reverse=True,
+                    )
+                    offset, limit = int(query.get("offset", 0)), int(query.get("limit", 1000))
+                    return self._json(200, {"success": True, "data": rows[offset : offset + limit]})
+                if parts.path == "/api/adverts_by_contact_type":
+                    cutoff = NOW - int(query["hours"]) * 3600
+                    rows = [
+                        a
+                        for a in ADVERTS
+                        if a["contact_type"] == query["contact_type"] and a["timestamp"] > cutoff
+                    ][::-1]
+                    offset, limit = int(query["offset"]), int(query["limit"])
+                    return self._json(200, {"success": True, "data": rows[offset : offset + limit]})
+                if parts.path == "/api/noise_floor_history":
+                    cutoff = NOW - int(query["hours"]) * 3600
+                    rows = [n for n in NOISE if n["timestamp"] > cutoff]
+                    offset, limit = int(query["offset"]), int(query["limit"])
+                    page = rows[offset : offset + limit][::-1]
+                    return self._json(200, {"success": True, "data": {"history": page}})
+                if parts.path == "/api/crc_error_history":
+                    cutoff = NOW - int(query["hours"]) * 3600
+                    rows = [c for c in CRC if c["timestamp"] > cutoff]
+                    return self._json(200, {"success": True, "data": {"history": rows}})
+                if parts.path == "/api/rrd_data":
+                    data = rrd_payload(int(query["start_time"]), int(query["end_time"]))
+                    data["data_source"] = outer.rrd_source
+                    return self._json(200, {"success": True, "data": data})
                 if parts.path == "/api/db_stats":
                     return self._json(
                         200, {"success": True, "data": {"packets": 2, "size": {"bytes": 4096}}}

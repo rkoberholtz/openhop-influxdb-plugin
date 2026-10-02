@@ -1080,7 +1080,7 @@
     },
     {
       "type": "row",
-      "title": "Exporter health",
+      "title": "History (imported from the Repeater, continued live)",
       "id": 30,
       "collapsed": false,
       "gridPos": {
@@ -1093,8 +1093,72 @@
     },
     {
       "type": "timeseries",
-      "title": "Lines written per minute",
+      "title": "Long-term traffic (RRD, packets/min)",
       "id": 31,
+      "datasource": {
+        "type": "influxdb",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 91
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "influxdb",
+            "uid": "${datasource}"
+          },
+          "query": "SELECT mean(\"rx_count_per_second\") * 60 AS \"received\", mean(\"tx_count_per_second\") * 60 AS \"transmitted\", mean(\"drop_count_per_second\") * 60 AS \"dropped\" FROM \"openhop_rrd\" WHERE \"repeater\" =~ /^$repeater$/ AND $timeFilter GROUP BY time($__interval) fill(none)",
+          "rawQuery": true,
+          "refId": "A",
+          "resultFormat": "time_series"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {},
+        "overrides": []
+      },
+      "options": {}
+    },
+    {
+      "type": "timeseries",
+      "title": "Long-term RF (RRD)",
+      "id": 32,
+      "datasource": {
+        "type": "influxdb",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 91
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "influxdb",
+            "uid": "${datasource}"
+          },
+          "query": "SELECT mean(\"avg_rssi\") AS \"avg RSSI (dBm)\", mean(\"avg_snr\") AS \"avg SNR (dB)\" FROM \"openhop_rrd\" WHERE \"repeater\" =~ /^$repeater$/ AND $timeFilter GROUP BY time($__interval) fill(none)",
+          "rawQuery": true,
+          "refId": "A",
+          "resultFormat": "time_series"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {},
+        "overrides": []
+      },
+      "options": {}
+    },
+    {
+      "type": "timeseries",
+      "title": "Noise floor samples",
+      "id": 33,
       "datasource": {
         "type": "influxdb",
         "uid": "${datasource}"
@@ -1103,7 +1167,133 @@
         "h": 8,
         "w": 8,
         "x": 0,
-        "y": 91
+        "y": 99
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "influxdb",
+            "uid": "${datasource}"
+          },
+          "query": "SELECT mean(\"noise_floor_dbm\") AS \"noise floor\" FROM \"openhop_noise_floor\" WHERE \"repeater\" =~ /^$repeater$/ AND $timeFilter GROUP BY time($__interval) fill(none)",
+          "rawQuery": true,
+          "refId": "A",
+          "resultFormat": "time_series"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "dBm"
+        },
+        "overrides": []
+      },
+      "options": {}
+    },
+    {
+      "type": "timeseries",
+      "title": "Adverts received by contact type",
+      "id": 34,
+      "datasource": {
+        "type": "influxdb",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 8,
+        "x": 8,
+        "y": 99
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "influxdb",
+            "uid": "${datasource}"
+          },
+          "query": "SELECT count(\"last_seen\") FROM \"openhop_advert_received\" WHERE \"repeater\" =~ /^$repeater$/ AND $timeFilter GROUP BY time($__interval), \"contact_type\" fill(0)",
+          "rawQuery": true,
+          "refId": "A",
+          "resultFormat": "time_series",
+          "alias": "$tag_contact_type"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "custom": {
+            "drawStyle": "bars",
+            "stacking": {
+              "mode": "normal"
+            },
+            "fillOpacity": 80
+          }
+        },
+        "overrides": []
+      },
+      "options": {}
+    },
+    {
+      "type": "timeseries",
+      "title": "CRC errors",
+      "id": 35,
+      "datasource": {
+        "type": "influxdb",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 8,
+        "x": 16,
+        "y": 99
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "influxdb",
+            "uid": "${datasource}"
+          },
+          "query": "SELECT sum(\"count\") FROM \"openhop_crc_error\" WHERE \"repeater\" =~ /^$repeater$/ AND $timeFilter GROUP BY time($__interval) fill(0)",
+          "rawQuery": true,
+          "refId": "A",
+          "resultFormat": "time_series",
+          "alias": "CRC errors"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "custom": {
+            "drawStyle": "bars",
+            "fillOpacity": 80
+          }
+        },
+        "overrides": []
+      },
+      "options": {}
+    },
+    {
+      "type": "row",
+      "title": "Exporter health",
+      "id": 36,
+      "collapsed": false,
+      "gridPos": {
+        "h": 1,
+        "w": 24,
+        "x": 0,
+        "y": 107
+      },
+      "panels": []
+    },
+    {
+      "type": "timeseries",
+      "title": "Lines written per minute",
+      "id": 37,
+      "datasource": {
+        "type": "influxdb",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 8,
+        "x": 0,
+        "y": 108
       },
       "targets": [
         {
@@ -1127,7 +1317,7 @@
     {
       "type": "timeseries",
       "title": "Spool backlog",
-      "id": 32,
+      "id": 38,
       "datasource": {
         "type": "influxdb",
         "uid": "${datasource}"
@@ -1136,7 +1326,7 @@
         "h": 8,
         "w": 8,
         "x": 8,
-        "y": 91
+        "y": 108
       },
       "targets": [
         {
@@ -1162,7 +1352,7 @@
     {
       "type": "timeseries",
       "title": "Stream connections",
-      "id": 33,
+      "id": 39,
       "datasource": {
         "type": "influxdb",
         "uid": "${datasource}"
@@ -1171,7 +1361,7 @@
         "h": 8,
         "w": 8,
         "x": 16,
-        "y": 91
+        "y": 108
       },
       "targets": [
         {

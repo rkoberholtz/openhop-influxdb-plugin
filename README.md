@@ -9,6 +9,7 @@ openHop Repeater ──REST /api/*────────► metrics     (every
                  ──WS   /ws/packets───► packets     (real time, gap backfill)
                  ──SSE  /api/logs_stream► logs      (real time, resumable)
                  ──REST /api/*────────► snapshots   (every 5 min)
+                 ──REST history APIs──► history     (full import, then every 5 min)
                                           │
                      batch + gzip + retry + disk spool
                                           ▼
@@ -32,6 +33,10 @@ several repeaters can share one bucket.
 | `openhop_advert` | `/api/stats` `neighbors` | `pubkey`, `contact_type`, `is_repeater`, `zero_hop` | `node_name`, `rssi`, `snr`, `advert_count`, `first_seen`, `last_seen`, `last_seen_age_seconds`, `latitude`, `longitude` |
 | `openhop_gps` | `/api/gps` | `state` | fix, satellites, DOP, speed, `latitude`, `longitude`, `altitude_m` |
 | `openhop_identities`, `openhop_acl`, `openhop_rooms`, `openhop_db`, `openhop_mqtt`, `openhop_crc_errors`, `openhop_advert_rate_limit` | matching `/api/*` endpoints | `item` for list payloads | every numeric value, flattened (`a_b_c`) |
+| `openhop_advert_received` | `/api/adverts_by_contact_type` (every advert the Repeater stored) | `pubkey`, `contact_type`, `is_repeater`, `zero_hop`, `new_neighbor` | `node_name`, `rssi`, `snr`, `route_type`, `advert_count`, `first_seen`, `last_seen`, `latitude`, `longitude` |
+| `openhop_noise_floor` | `/api/noise_floor_history` | — | `noise_floor_dbm` (each stored sample) |
+| `openhop_crc_error` | `/api/crc_error_history` | — | `count` (each stored CRC error event) |
+| `openhop_rrd` | `/api/rrd_data` (imported once) | `resolution` (`1m`, `5m`, `1h`) | `rx_count_per_second`, `tx_count_per_second`, `drop_count_per_second`, `type_N_per_second`, `avg_rssi`, `avg_snr`, `avg_length`, `avg_score`, `neighbor_count` |
 | `openhop_exporter` | the plugin itself | `stream` | lines written, errors, spool size, connection state |
 
 The metric families come from the official
@@ -140,11 +145,13 @@ plugin manager runs in the same container.
 | `influx_username` / `influx_password` | `""` | v1 basic auth |
 | `influx_create_database` | `true` | v1 only: run `CREATE DATABASE` if the database is missing (needs admin) |
 | `influx_verify_tls` | `true` | Verify InfluxDB TLS certificates |
-| `stream_metrics` / `stream_packets` / `stream_logs` / `stream_snapshots` | `true` | Enable each stream |
+| `stream_metrics` / `stream_packets` / `stream_logs` / `stream_snapshots` / `stream_history` | `true` | Enable each stream |
 | `metrics_interval_seconds` | `30` | Metrics poll interval (5–3600) |
 | `snapshot_interval_seconds` | `300` | Snapshot poll interval (30–86400) |
 | `request_timeout_seconds` | `10` | HTTP timeout for Repeater and InfluxDB calls |
-| `initial_backfill_hours` | `24` | On first start, also ship stored packets from this many hours back (0 disables) |
+| `initial_backfill_hours` | `"all"` | On first start, import the Repeater's stored history: `"all"`, a number of hours, or `0` for none |
+| `backfill_hours` | `"all"` | Window for a manual re-import (`--backfill` default, `backfill_request_id`) |
+| `backfill_request_id` | `""` | Set to any new value and save with restart to re-import `backfill_hours` of history once |
 | `log_min_level` | `INFO` | Minimum Repeater log level to ship |
 | `include_payload` / `include_raw_packet` | `false` | Ship packet payload hex / raw packet hex |
 | `include_locations` | `true` | Ship GPS and advert coordinates |
@@ -153,6 +160,40 @@ plugin manager runs in the same container.
 | `spool_max_mb` | `50` | Disk spool cap for undeliverable batches (0 disables spooling) |
 
 Restart the plugin after changing settings (the Settings dialog can do this).
+
+## Importing history
+
+On its **first start** the plugin imports everything the Repeater has stored
+(`initial_backfill_hours`, default `"all"`), alongside the live streams:
+
+| Stored on the Repeater | How far back | Imported as |
+| --- | --- | --- |
+| Every packet (SQLite) | `storage.retention.sqlite_cleanup_days` (default 31 days) | `openhop_packet` |
+| Every advert received | same retention | `openhop_advert_received` |
+| Noise-floor samples | same retention | `openhop_noise_floor` |
+| CRC error events | same retention | `openhop_crc_error` |
+| Aggregated traffic/RF (RRD) | 1-min steps for 7 days, 5-min for 30 days, hourly for **1 year** | `openhop_rrd` |
+| Logs | only the in-memory buffer | `openhop_log` (sent on connect) |
+
+Counters such as total RX/forwarded have no history on the Repeater; their series
+start when the plugin starts (the RRD import covers the past year at lower resolution).
+
+After the import, adverts, noise floor and CRC errors keep flowing every
+`snapshot_interval_seconds`, and packets keep flowing live. Each source resumes
+from its own cursor in `state-influxdb.json` and only advances it after a whole
+window has shipped, so an interrupted import is redone rather than left with a gap.
+Packets are paged by timestamp, so even a month of history on a Pi imports with
+bounded memory.
+
+**Re-importing** is safe at any time: points keep their original timestamps and
+tags, so InfluxDB overwrites them instead of duplicating. Two ways:
+
+- From the Repeater UI (no shell needed): in the plugin's **Settings**, set
+  `backfill_request_id` to any new value (for example today's date), optionally set
+  `backfill_hours`, and save with restart. The import runs once in the background;
+  `GET /api/plugins/runtime?id=community.influxdb` shows `backfill` → `done`.
+- From a shell: `openhop-influxdb --backfill` (everything) or `--backfill 72`
+  (last 72 hours). It flushes and exits; the running service's cursors are untouched.
 
 ## Reliability
 
@@ -179,6 +220,7 @@ Restart the plugin after changing settings (the Settings dialog can do this).
 openhop-influxdb --check-config          # validate config.json, print it redacted
 openhop-influxdb --once --dry-run        # one collection cycle, print line protocol
 openhop-influxdb --once                  # one collection cycle, write to InfluxDB
+openhop-influxdb --backfill [HOURS|all]  # import stored Repeater history, then exit
 openhop-influxdb                         # run as a service (what the plugin manager does)
 ```
 
@@ -221,8 +263,11 @@ WebSocket and the `/api/logs_stream` SSE feed with live synthetic data:
 # then use "repeater_url": "http://127.0.0.1:8765", "repeater_api_token": "dev-token"
 ```
 
-Note: a `--dry-run` never saves the packet resume point, so a real run afterwards
-still performs the full `initial_backfill_hours` backfill.
+The fake keeps 35 days of packets, 30 days of adverts, 31 days of noise samples and
+a year of RRD data, so the history import can be exercised end to end.
+
+Note: `--dry-run` and `--backfill` never save resume points, so a later service run
+still performs its own first-start import.
 
 ## Licence
 

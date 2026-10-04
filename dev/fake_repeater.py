@@ -20,7 +20,7 @@ from aiohttp import WSMsgType, web
 
 PACKET_TYPES = [0, 1, 2, 3, 4, 5, 8, 9]
 NODES = {
-    f"{i:02x}" + "a1b2c3d4e5f6" * 5: {
+    f"{i:02x}" + "a1b2c3d4e5f6" * 5 + "07": {
         "node_name": name,
         "is_repeater": rep,
         "contact_type": ctype,
@@ -103,6 +103,8 @@ class FakeRepeater:
         rssi = round(random.gauss(-98 - 8 * rx_index, 8))
         snr = round(random.gauss(4, 4), 2)
         hops = [f"{random.randrange(256):02x}" for _ in range(random.randint(0, 4))]
+        # An ADVERT payload starts with the advertiser's 32-byte public key.
+        advertiser = random.choice(list(NODES)) if ptype == 4 else None
         c = self.counters
         c["rx_count"] += 1
         c["recv_flood_count" if route == 1 else "recv_direct_count"] += 1
@@ -135,21 +137,21 @@ class FakeRepeater:
             "is_duplicate": duplicate,
             "drop_reason": "duplicate" if duplicate else ("policy" if dropped else None),
             "packet_hash": f"{random.getrandbits(64):016x}",
-            "src_hash": f"{random.randrange(256):02x}",
+            "src_hash": advertiser[:2] if advertiser else f"{random.randrange(256):02x}",
             "dst_hash": f"{random.randrange(256):02x}",
             "path_hash": f"{random.randrange(256):02x}",
             "original_path": hops or None,
             "forwarded_path": [*hops, "e7"] if transmitted else None,
             "path_hash_size": 1,
-            "payload": "".join(f"{random.randrange(256):02x}" for _ in range(8)),
+            "payload": (advertiser or "")
+            + "".join(f"{random.randrange(256):02x}" for _ in range(8)),
             "raw_packet": "ab" * 12,
             "lbt_attempts": random.choice([1, 1, 1, 2, 3]) if transmitted else 0,
             "lbt_channel_busy": random.random() < 0.1,
         }
         self.packets.append(packet)
         if ptype == 4 and self.advert_rows:
-            pubkey = random.choice(list(NODES))
-            prev = next(a for a in reversed(self.advert_rows) if a["pubkey"] == pubkey)
+            prev = next(a for a in reversed(self.advert_rows) if a["pubkey"] == advertiser)
             self.advert_rows.append(
                 dict(
                     prev,

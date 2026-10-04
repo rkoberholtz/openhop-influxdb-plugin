@@ -98,6 +98,17 @@ def test_packet_to_point_from_db_row():
     )
 
 
+def test_advert_packet_tags_advertiser_pubkey():
+    pubkey = "AB" * 32
+    advert = dict(PACKETS[0], payload=pubkey + "00ff" * 40)
+    point = packet_to_point(advert, include_payload=False, include_raw=False)
+    assert point.tags["src_pubkey"] == pubkey.lower()
+    assert "payload" not in point.fields
+    for record in (PACKETS[0], dict(advert, payload="zz" * 40), dict(advert, type=2)):
+        tags = packet_to_point(record, include_payload=False, include_raw=False).tags
+        assert "src_pubkey" not in tags
+
+
 def test_packet_ws_record_and_db_row_share_series_and_time():
     ws_record = dict(PACKETS[1], transmitted=False, is_duplicate=True, airtime_ms=12.5)
     ws_record.pop("id")

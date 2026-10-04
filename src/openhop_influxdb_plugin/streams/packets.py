@@ -87,6 +87,22 @@ def _type_tag(value: Any, names: dict[int, str]) -> tuple[str | None, str | None
     return str(number), names.get(number, f"UNKNOWN_{number}")
 
 
+def _advert_pubkey(type_id: str | None, payload: Any) -> str | None:
+    """The advertiser's public key: the first 32 bytes of an ADVERT payload.
+
+    Shipped as a tag even when the payload itself is not, so nodes can be split
+    by the radio that heard them (the Repeater's adverts table has no radio).
+    """
+    if type_id != "4" or not isinstance(payload, str) or len(payload) < 64:
+        return None
+    key = payload[:64].lower()
+    try:
+        bytes.fromhex(key)
+    except ValueError:
+        return None
+    return key
+
+
 def packet_to_point(
     record: dict[str, Any], *, include_payload: bool, include_raw: bool
 ) -> Point | None:
@@ -108,6 +124,7 @@ def packet_to_point(
         "drop_reason": str(drop_reason)[:64] if drop_reason else None,
         "rx_radio_id": str(record["rx_radio_id"]) if record.get("rx_radio_id") else None,
         "tx_radio_id": str(record["tx_radio_id"]) if record.get("tx_radio_id") else None,
+        "src_pubkey": _advert_pubkey(type_id, record.get("payload")),
     }
 
     fields: dict[str, Any] = {}

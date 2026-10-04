@@ -28,7 +28,7 @@ several repeaters can share one bucket.
 | Measurement | Source | Tags | Fields |
 | --- | --- | --- | --- |
 | `openhop_repeater_*`, `openhop_system_*` (≈120 families) | `/api/stats`, `/api/packet_stats`, `/api/packet_type_stats`, `/api/route_stats`, `/api/lbt_diagnostics`, `/api/noise_floor_stats`, `/api/neighbor_links` | the metric's labels | `value` |
-| `openhop_packet` | `/ws/packets` + `/api/bulk_packets` | `type`, `type_name`, `route`, `route_name`, `transmitted`, `is_duplicate`, `dropped`, `drop_reason`, `rx_radio_id`, `tx_radio_id` | `rssi`, `snr`, `score`, `length`, `payload_length`, `tx_delay_ms`, `airtime_ms`, `lbt_attempts`, `lbt_channel_busy`, `hop_count`, `original_path`, `forwarded_path`, `packet_hash`, `src_hash`, `dst_hash`, `path_hash`, … |
+| `openhop_packet` | `/ws/packets` + `/api/bulk_packets` | `type`, `type_name`, `route`, `route_name`, `transmitted`, `is_duplicate`, `dropped`, `drop_reason`, `rx_radio_id`, `tx_radio_id`, `src_pubkey` (ADVERT only: the advertiser's public key) | `rssi`, `snr`, `score`, `length`, `payload_length`, `tx_delay_ms`, `airtime_ms`, `lbt_attempts`, `lbt_channel_busy`, `hop_count`, `original_path`, `forwarded_path`, `packet_hash`, `src_hash`, `dst_hash`, `path_hash`, … |
 | `openhop_log` | `/api/logs_stream` | `level`, `logger` | `message`, `log_id` |
 | `openhop_advert` | `/api/stats` `neighbors` | `pubkey`, `contact_type`, `is_repeater`, `zero_hop` | `node_name`, `rssi`, `snr`, `advert_count`, `first_seen`, `last_seen`, `last_seen_age_seconds`, `latitude`, `longitude` |
 | `openhop_radio` | `/api/stats` `radios` + `radio_stack` (one point per radio; air settings inherit from the top-level `radio:` like the Repeater does) | `radio_id`, `radio_type`, `default` | `frequency_hz`, `bandwidth_hz`, `spreading_factor`, `coding_rate`, `tx_power_dbm`, `preamble_length`, `configured` |
@@ -200,6 +200,19 @@ tags, so InfluxDB overwrites them instead of duplicating. Two ways:
   `GET /api/plugins/runtime?id=community.influxdb` shows `backfill` → `done`.
 - From a shell: `openhop-influxdb --backfill` (everything) or `--backfill 72`
   (last 72 hours). It flushes and exits; the running service's cursors are untouched.
+
+The overwrite relies on identical tags. Version 0.1.2 added the `src_pubkey` tag
+to ADVERT packets, so ADVERT points written by 0.1.1 or earlier get no tag on
+re-import; they would land in a second series and be counted twice. The
+**Nodes heard by radio** panel fills in from the upgrade onwards. To fill in
+history as well, first delete the old ADVERT points for the window the Repeater
+still holds, then re-import it. For example, for the last 7 days:
+
+- InfluxDB 1.x: `DELETE FROM "openhop_packet" WHERE "type_name" = 'ADVERT' AND time > now() - 7d`
+- InfluxDB 2.x: `influx delete --bucket openhop --start <7 days ago, RFC3339> --stop <now>
+  --predicate '_measurement="openhop_packet" AND type_name="ADVERT"'`
+
+then run `openhop-influxdb --backfill 168`.
 
 ## Reliability
 

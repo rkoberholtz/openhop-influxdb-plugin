@@ -225,6 +225,39 @@ panel("timeseries", "Drops by radio", [target(
     f'SELECT count("rssi") FROM "openhop_packet" WHERE {RX} AND "dropped" = \'true\' '
     'AND $timeFilter GROUP BY time($__interval), "rx_radio_id" fill(0)',
     alias="$tag_rx_radio_id")], 16, 8, extra=bars())
+# ADVERT packets carry the advertiser's pubkey (src_pubkey), so they show which
+# radio heard which node. A counts adverts; B's selector time is the last one
+# heard; C looks up names from the latest neighbour snapshot (any time).
+ADV = f'{RX} AND "type_name" = \'ADVERT\' AND "src_pubkey" != \'\' AND $timeFilter'
+panel("table", "Nodes heard by radio", [
+    target(f'SELECT count("rssi") AS "adverts" FROM "openhop_packet" WHERE {ADV} '
+           'GROUP BY "rx_radio_id", "src_pubkey"', "A", fmt="table"),
+    target(f'SELECT last("rssi") AS "last RSSI (dBm)", "snr" AS "last SNR (dB)" '
+           f'FROM "openhop_packet" WHERE {ADV} GROUP BY "rx_radio_id", "src_pubkey"', "B",
+           fmt="table"),
+    target(f'SELECT last("node_name") AS "name" FROM "openhop_advert" WHERE {R} '
+           'GROUP BY "pubkey", "contact_type"', "C", fmt="table"),
+], 0, 24, 10, extra={"transformations": [
+    {"id": "organize", "filter": {"id": "byRefId", "options": "A"},
+     "options": {"excludeByName": {"Time": True}}},
+    {"id": "merge", "filter": {"id": "byRefId", "options": "/^[AB]$/"}, "options": {}},
+    {"id": "organize", "filter": {"id": "byRefId", "options": "C"},
+     "options": {"excludeByName": {"Time": True}, "renameByName": {"pubkey": "src_pubkey"}}},
+    {"id": "joinByField", "options": {"byField": "src_pubkey", "mode": "outerTabular"}},
+    {"id": "organize", "options": {
+        "indexByName": {"rx_radio_id": 0, "name": 1, "contact_type": 2, "src_pubkey": 3,
+                        "adverts": 4, "last RSSI (dBm)": 5, "last SNR (dB)": 6, "Time": 7},
+        "renameByName": {"rx_radio_id": "radio", "contact_type": "type",
+                         "src_pubkey": "pubkey", "Time": "last heard"}}},
+    {"id": "filterByValue", "options": {"type": "exclude", "match": "any", "filters": [
+        {"fieldName": "radio", "config": {"id": "isNull", "options": {}}}]}},
+    {"id": "sortBy", "options": {"sort": [{"field": "adverts", "desc": True}]}},
+], "fieldConfig": {"defaults": {}, "overrides": [
+    {"matcher": {"id": "byName", "options": "last heard"},
+     "properties": [{"id": "unit", "value": "dateTimeFromNow"}]},
+    {"matcher": {"id": "byName", "options": "pubkey"},
+     "properties": [{"id": "custom.width", "value": 160}]},
+]}})
 
 # -- Traffic -------------------------------------------------------------------
 row("Traffic")

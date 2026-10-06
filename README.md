@@ -57,6 +57,12 @@ Notes on the schema:
   floor and status are the default radio's). Only packet records say which radio
   received (`rx_radio_id`) and sent (`tx_radio_id`) them, so the dashboard's
   **Per radio** row is built from `openhop_packet`.
+- **Which radio hears which node comes from adverts.** Only ADVERT packets name
+  their sender (`src_pubkey`). **Nodes heard by radio** lists each radio/node pair.
+  **Node coverage by radio** has one row per node and a column per radio, and
+  highlights nodes heard on only one radio. Adverts are flooded, so set
+  **Advert hops** to *Direct only* to count only adverts heard straight from the
+  node rather than through a relay.
 - **Packets are idempotent.** A packet seen live and again during backfill gets
   the same timestamp and tags, so InfluxDB overwrites it instead of duplicating it.
 
@@ -204,9 +210,9 @@ tags, so InfluxDB overwrites them instead of duplicating. Two ways:
 The overwrite relies on identical tags. Version 0.1.2 added the `src_pubkey` tag
 to ADVERT packets, so ADVERT points written by 0.1.1 or earlier get no tag on
 re-import; they would land in a second series and be counted twice. The
-**Nodes heard by radio** panel fills in from the upgrade onwards. To fill in
-history as well, first delete the old ADVERT points for the window the Repeater
-still holds, then re-import it. For example, for the last 7 days:
+**Nodes heard by radio** and **Node coverage by radio** panels fill in from the
+upgrade onwards. To fill in history as well, first delete the old ADVERT points
+for the window the Repeater still holds, then re-import it. For example, for the last 7 days:
 
 - InfluxDB 1.x: `DELETE FROM "openhop_packet" WHERE "type_name" = 'ADVERT' AND time > now() - 7d`
 - InfluxDB 2.x: `influx delete --bucket openhop --start <7 days ago, RFC3339> --stop <now>

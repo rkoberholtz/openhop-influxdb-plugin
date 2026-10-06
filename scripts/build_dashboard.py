@@ -204,7 +204,8 @@ panel("table", "Packet types by radio", [target(
         {"id": "groupingToMatrix", "options": {
             "columnField": "rx_radio_id", "rowField": "type_name", "valueField": "count",
             "emptyValue": "zero"}},
-    ]})
+        {"id": "organize", "options": {"renameByName": {"type_name\\rx_radio_id": "type"}}},
+    ], "fieldConfig": {"defaults": {"displayName": "${__field.name}"}, "overrides": []}})
 panel("timeseries", "Received by radio", [target(
     f'SELECT count("rssi") FROM "openhop_packet" WHERE {RX} AND $timeFilter '
     'GROUP BY time($__interval), "rx_radio_id" fill(0)', alias="$tag_rx_radio_id")],
@@ -228,15 +229,20 @@ panel("timeseries", "Drops by radio", [target(
 # ADVERT packets carry the advertiser's pubkey (src_pubkey), so they show which
 # radio heard which node. A counts adverts; B's selector time is the last one
 # heard; C looks up names from the latest neighbour snapshot (any time).
-ADV = f'{RX} AND "type_name" = \'ADVERT\' AND "src_pubkey" != \'\' AND $timeFilter'
+# Adverts are flooded, so $max_hops can narrow them to ones heard straight from
+# the node (0 hops) rather than through a relay.
+ADV_ALL = (f'{R} AND "type_name" = \'ADVERT\' AND "src_pubkey" != \'\' '
+           'AND "hop_count" <= $max_hops AND $timeFilter')
+ADV = f'{ADV_ALL} AND "rx_radio_id" =~ /^$radio$/'
+NAMES = target(f'SELECT last("node_name") AS "name" FROM "openhop_advert" WHERE {R} '
+               'GROUP BY "pubkey", "contact_type"', "C", fmt="table")
 panel("table", "Nodes heard by radio", [
     target(f'SELECT count("rssi") AS "adverts" FROM "openhop_packet" WHERE {ADV} '
            'GROUP BY "rx_radio_id", "src_pubkey"', "A", fmt="table"),
     target(f'SELECT last("rssi") AS "last RSSI (dBm)", "snr" AS "last SNR (dB)" '
            f'FROM "openhop_packet" WHERE {ADV} GROUP BY "rx_radio_id", "src_pubkey"', "B",
            fmt="table"),
-    target(f'SELECT last("node_name") AS "name" FROM "openhop_advert" WHERE {R} '
-           'GROUP BY "pubkey", "contact_type"', "C", fmt="table"),
+    NAMES,
 ], 0, 24, 10, extra={"transformations": [
     {"id": "organize", "filter": {"id": "byRefId", "options": "A"},
      "options": {"excludeByName": {"Time": True}}},
@@ -255,6 +261,44 @@ panel("table", "Nodes heard by radio", [
 ], "fieldConfig": {"defaults": {}, "overrides": [
     {"matcher": {"id": "byName", "options": "last heard"},
      "properties": [{"id": "unit", "value": "dateTimeFromNow"}]},
+    {"matcher": {"id": "byName", "options": "pubkey"},
+     "properties": [{"id": "custom.width", "value": 160}]},
+]}})
+# One row per node, one column of advert counts per radio (blank = never heard on
+# it). B counts the radios that heard the node, so single-radio nodes sort to the
+# top. It ignores $radio: whether a node is unique to a radio needs all of them.
+panel("table", "Node coverage by radio", [
+    target(f'SELECT count("rssi") AS "adverts" FROM "openhop_packet" WHERE {ADV_ALL} '
+           'GROUP BY "rx_radio_id", "src_pubkey"', "A", fmt="table"),
+    target('SELECT count("adverts") AS "radios" FROM (SELECT count("rssi") AS "adverts" '
+           f'FROM "openhop_packet" WHERE {ADV_ALL} GROUP BY "rx_radio_id", "src_pubkey") '
+           'GROUP BY "src_pubkey"', "B", fmt="table"),
+    NAMES,
+], 0, 24, 10, extra={"transformations": [
+    {"id": "groupingToMatrix", "filter": {"id": "byRefId", "options": "A"}, "options": {
+        "columnField": "rx_radio_id", "rowField": "src_pubkey", "valueField": "adverts",
+        "emptyValue": "null"}},
+    # The matrix frame loses its refId, so this rename cannot be filtered.
+    {"id": "organize", "options": {"renameByName": {"src_pubkey\\rx_radio_id": "src_pubkey"}}},
+    {"id": "organize", "filter": {"id": "byRefId", "options": "/^[BC]$/"},
+     "options": {"excludeByName": {"Time": True}, "renameByName": {"pubkey": "src_pubkey"}}},
+    # Join names onto B first: a single three-frame outerTabular join leaves
+    # unmatched rows behind.
+    {"id": "joinByField", "filter": {"id": "byRefId", "options": "/^[BC]$/"},
+     "options": {"byField": "src_pubkey", "mode": "outerTabular"}},
+    {"id": "joinByField", "options": {"byField": "src_pubkey", "mode": "outerTabular"}},
+    {"id": "filterByValue", "options": {"type": "exclude", "match": "any", "filters": [
+        {"fieldName": "radios", "config": {"id": "isNull", "options": {}}}]}},
+    {"id": "organize", "options": {
+        "indexByName": {"name": 0, "contact_type": 1, "src_pubkey": 2, "radios": 3},
+        "renameByName": {"contact_type": "type", "src_pubkey": "pubkey"}}},
+    {"id": "sortBy", "options": {"sort": [{"field": "radios"}]}},
+], "fieldConfig": {"defaults": {"displayName": "${__field.name}"}, "overrides": [
+    {"matcher": {"id": "byName", "options": "radios"},
+     "properties": [
+         {"id": "custom.cellOptions", "value": {"type": "color-background"}},
+         {"id": "thresholds", "value": {"mode": "absolute", "steps": [
+             {"color": "orange", "value": None}, {"color": "transparent", "value": 2}]}}]},
     {"matcher": {"id": "byName", "options": "pubkey"},
      "properties": [{"id": "custom.width", "value": 160}]},
 ]}})
@@ -556,6 +600,13 @@ dashboard = {
                 "multi": True,
                 "includeAll": True,
                 "current": {"text": "All", "value": "$__all"},
+            },
+            {
+                "name": "max_hops",
+                "label": "Advert hops",
+                "type": "custom",
+                "query": "Any : 255,Direct only : 0",
+                "current": {"text": "Any", "value": "255"},
             },
             {
                 "name": "log_level",

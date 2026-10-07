@@ -60,9 +60,12 @@ Notes on the schema:
 - **Which radio hears which node comes from adverts.** Only ADVERT packets name
   their sender (`src_pubkey`). **Nodes heard by radio** lists each radio/node pair.
   **Node coverage by radio** has one row per node and a column per radio, and
-  highlights nodes heard on only one radio. Adverts are flooded, so set
-  **Advert hops** to *Direct only* to count only adverts heard straight from the
-  node rather than through a relay.
+  highlights nodes heard on only one radio. Both count only the first copy of
+  each advert (`is_duplicate = false`). The Repeater dedups across all its
+  radios, so a later copy, such as another repeater re-flooding what we
+  forwarded, is not counted as a receive on the radio that heard it. Adverts
+  are flooded, so set **Advert hops** to *Direct only* to count only adverts
+  heard straight from the node rather than through a relay.
 - **Packets are idempotent.** A packet seen live and again during backfill gets
   the same timestamp and tags, so InfluxDB overwrites it instead of duplicating it.
 

@@ -229,10 +229,13 @@ panel("timeseries", "Drops by radio", [target(
 # ADVERT packets carry the advertiser's pubkey (src_pubkey), so they show which
 # radio heard which node. A counts adverts; B's selector time is the last one
 # heard; C looks up names from the latest neighbour snapshot (any time).
-# Adverts are flooded, so $max_hops can narrow them to ones heard straight from
-# the node (0 hops) rather than through a relay.
+# Only the first copy of each advert counts: the Repeater dedups across all its
+# radios, so later copies (another repeater re-flooding what we forwarded, or an
+# echo of our own transmission) are is_duplicate and say nothing about which
+# radio first heard the node. Adverts are flooded, so $max_hops can also narrow
+# them to ones heard straight from the node (0 hops) rather than through a relay.
 ADV_ALL = (f'{R} AND "type_name" = \'ADVERT\' AND "src_pubkey" != \'\' '
-           'AND "hop_count" <= $max_hops AND $timeFilter')
+           'AND "is_duplicate" = \'false\' AND "hop_count" <= $max_hops AND $timeFilter')
 ADV = f'{ADV_ALL} AND "rx_radio_id" =~ /^$radio$/'
 NAMES = target(f'SELECT last("node_name") AS "name" FROM "openhop_advert" WHERE {R} '
                'GROUP BY "pubkey", "contact_type"', "C", fmt="table")

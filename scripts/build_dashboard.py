@@ -234,8 +234,10 @@ panel("timeseries", "Drops by radio", [target(
 # echo of our own transmission) are is_duplicate and say nothing about which
 # radio first heard the node. Adverts are flooded, so $max_hops can also narrow
 # them to ones heard straight from the node (0 hops) rather than through a relay.
+# Adverts without an rx_radio_id would form an unnamed radio column, so drop them.
 ADV_ALL = (f'{R} AND "type_name" = \'ADVERT\' AND "src_pubkey" != \'\' '
-           'AND "is_duplicate" = \'false\' AND "hop_count" <= $max_hops AND $timeFilter')
+           'AND "rx_radio_id" != \'\' AND "is_duplicate" = \'false\' '
+           'AND "hop_count" <= $max_hops AND $timeFilter')
 ADV = f'{ADV_ALL} AND "rx_radio_id" =~ /^$radio$/'
 NAMES = target(f'SELECT last("node_name") AS "name" FROM "openhop_advert" WHERE {R} '
                'GROUP BY "pubkey", "contact_type"', "C", fmt="table")

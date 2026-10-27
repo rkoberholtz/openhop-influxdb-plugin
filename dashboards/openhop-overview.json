@@ -1041,11 +1041,11 @@
             "type": "influxdb",
             "uid": "${datasource}"
           },
-          "query": "SELECT count(\"rssi\") FROM \"openhop_packet\" WHERE \"repeater\" =~ /^$repeater$/ AND \"tx_radio_id\" =~ /^$radio$/ AND \"transmitted\" = 'true' AND $timeFilter GROUP BY time($__interval), \"tx_radio_id\" fill(0)",
+          "query": "SELECT count(\"sent\") FROM \"openhop_packet_tx\" WHERE \"repeater\" =~ /^$repeater$/ AND \"radio_id\" =~ /^$radio$/ AND $timeFilter GROUP BY time($__interval), \"radio_id\" fill(0)",
           "rawQuery": true,
           "refId": "A",
           "resultFormat": "time_series",
-          "alias": "$tag_tx_radio_id"
+          "alias": "$tag_radio_id"
         }
       ],
       "fieldConfig": {
@@ -3509,10 +3509,11 @@
             "type": "influxdb",
             "uid": "${datasource}"
           },
-          "query": "SELECT mean(\"noise_floor_dbm\") AS \"noise floor\" FROM \"openhop_noise_floor\" WHERE \"repeater\" =~ /^$repeater$/ AND $timeFilter GROUP BY time($__interval) fill(none)",
+          "query": "SELECT mean(\"noise_floor_dbm\") FROM \"openhop_noise_floor\" WHERE \"repeater\" =~ /^$repeater$/ AND $timeFilter GROUP BY time($__interval), \"radio_id\" fill(none)",
           "rawQuery": true,
           "refId": "A",
-          "resultFormat": "time_series"
+          "resultFormat": "time_series",
+          "alias": "noise floor $tag_radio_id"
         }
       ],
       "fieldConfig": {
@@ -3584,11 +3585,11 @@
             "type": "influxdb",
             "uid": "${datasource}"
           },
-          "query": "SELECT sum(\"count\") FROM \"openhop_crc_error\" WHERE \"repeater\" =~ /^$repeater$/ AND $timeFilter GROUP BY time($__interval) fill(0)",
+          "query": "SELECT sum(\"count\") FROM \"openhop_crc_error\" WHERE \"repeater\" =~ /^$repeater$/ AND $timeFilter GROUP BY time($__interval), \"radio_id\" fill(0)",
           "rawQuery": true,
           "refId": "A",
           "resultFormat": "time_series",
-          "alias": "CRC errors"
+          "alias": "CRC errors $tag_radio_id"
         }
       ],
       "fieldConfig": {

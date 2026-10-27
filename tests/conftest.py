@@ -233,6 +233,10 @@ class FakeInflux:
         self.v1_databases: set[str] | None = None
         self.v1_admin = True
         self.queries: list[str] = []
+        # When set, each write blocks until ``release`` is set (``arrived`` marks it).
+        self.hold = False
+        self.arrived = threading.Event()
+        self.release = threading.Event()
         outer = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -263,6 +267,9 @@ class FakeInflux:
                         return self._reply(404, {"error": f'database not found: "{db}"'})
                 if self.headers.get("Content-Encoding") == "gzip":
                     body = gzip.decompress(body)
+                if outer.hold:
+                    outer.arrived.set()
+                    outer.release.wait(10)
                 code = outer.responses.pop(0) if outer.responses else 204
                 if code == 204:
                     query = {k: v[0] for k, v in parse_qs(parts.query).items()}
@@ -280,6 +287,7 @@ class FakeInflux:
         return [line for w in self.writes for line in w[3].splitlines() if line]
 
     def close(self):
+        self.release.set()
         self.server.shutdown()
 
 

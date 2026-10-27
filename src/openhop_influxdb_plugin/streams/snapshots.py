@@ -162,11 +162,44 @@ RADIO_FIELDS = {
 }
 
 
+# radio_profiles key -> field name. The Repeater has already resolved these.
+PROFILE_FIELDS = {
+    "frequency_hz": "frequency_hz",
+    "tx_power": "tx_power_dbm",
+    "bandwidth_hz": "bandwidth_hz",
+    "spreading_factor": "spreading_factor",
+    "coding_rate": "coding_rate",
+    "preamble_length": "preamble_length",
+}
+
+
+def _profile_points(profiles: list[Any], default: str | None, ts: int) -> list[Point]:
+    points = []
+    for profile in profiles:
+        if not isinstance(profile, dict) or not profile.get("radio_id"):
+            continue
+        rid = str(profile["radio_id"])
+        fields: dict[str, Any] = {"configured": 1.0}
+        for key, name in PROFILE_FIELDS.items():
+            number = _num(profile.get(key))
+            if number is not None:
+                fields[name] = number
+        tags = {
+            "radio_id": rid,
+            "radio_type": str(profile.get("radio_type") or "unknown"),
+            "default": "true" if rid == default else "false",
+        }
+        points.append(Point("openhop_radio", fields, tags, ts))
+    return points
+
+
 def radio_points(stats: Any, ts: int) -> list[Point]:
     """One point per radio in the Repeater's radio stack, from /api/stats.
 
-    A ``radios:`` entry inherits the top-level ``radio_type`` and ``radio`` air
-    settings unless it sets its own (as the Repeater does when building it). A
+    Newer Repeaters report ``radio_profiles``: each radio's effective air settings,
+    with defaults and inheritance already applied, so those are used as they are.
+    Otherwise this falls back to the raw config: a ``radios:`` entry inherits the
+    top-level ``radio_type`` and ``radio`` air settings unless it sets its own. A
     single-radio Repeater has no ``radios:`` list; it gets one point for the id the
     radio stack reports.
     """
@@ -174,6 +207,11 @@ def radio_points(stats: Any, ts: int) -> list[Point]:
         return []
     config = stats.get("config") if isinstance(stats.get("config"), dict) else {}
     stack = stats.get("radio_stack") if isinstance(stats.get("radio_stack"), dict) else {}
+    profiles = stats.get("radio_profiles")
+    if isinstance(profiles, list):
+        points = _profile_points(profiles, stack.get("default_radio"), ts)
+        if points:
+            return points
     base_radio = config.get("radio") if isinstance(config.get("radio"), dict) else {}
     base_type = stats.get("radio_type") or config.get("radio_type")
 

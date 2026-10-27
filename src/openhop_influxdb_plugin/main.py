@@ -232,6 +232,7 @@ def main(argv: list[str] | None = None) -> int:
     state = PersistentState(
         data_dir / "state-influxdb.json", readonly=args.dry_run or args.backfill is not None
     )
+    state.durable = writer.durable
     ctx = StreamContext(config, api, writer, status, state, data_dir, stop)
 
     status.message = "waiting for Repeater API"

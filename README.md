@@ -28,15 +28,16 @@ several repeaters can share one bucket.
 | Measurement | Source | Tags | Fields |
 | --- | --- | --- | --- |
 | `openhop_repeater_*`, `openhop_system_*` (≈120 families) | `/api/stats`, `/api/packet_stats`, `/api/packet_type_stats`, `/api/route_stats`, `/api/lbt_diagnostics`, `/api/noise_floor_stats`, `/api/neighbor_links` | the metric's labels | `value` |
-| `openhop_packet` | `/ws/packets` + `/api/bulk_packets` | `type`, `type_name`, `route`, `route_name`, `transmitted`, `is_duplicate`, `dropped`, `drop_reason`, `rx_radio_id`, `tx_radio_id`, `src_pubkey` (ADVERT only: the advertiser's public key) | `rssi`, `snr`, `score`, `length`, `payload_length`, `tx_delay_ms`, `airtime_ms`, `lbt_attempts`, `lbt_channel_busy`, `hop_count`, `original_path`, `forwarded_path`, `packet_hash`, `src_hash`, `dst_hash`, `path_hash`, … |
+| `openhop_packet` | `/ws/packets` + `/api/bulk_packets` | `type`, `type_name`, `route`, `route_name`, `transmitted`, `is_duplicate`, `dropped`, `drop_reason`, `rx_radio_id`, `tx_radio_id`, `src_pubkey` (ADVERT only: the advertiser's public key) | `rssi`, `snr`, `score`, `length`, `payload_length`, `tx_delay_ms`, `airtime_ms`, `lbt_attempts`, `lbt_channel_busy`, `hop_count`, `original_path`, `forwarded_path`, `packet_hash`, `src_hash`, `dst_hash`, `path_hash`, `tx_radio_ids`, `tx_radio_count`, … |
+| `openhop_packet_tx` | same packets, one point per radio a forwarded packet was sent on (`tx_radio_ids`, else `tx_radio_id`) | `radio_id`, `type`, `type_name` | `sent`, `airtime_ms`, `tx_delay_ms`, `length`, `packet_hash` |
 | `openhop_log` | `/api/logs_stream` | `level`, `logger` | `message`, `log_id` |
 | `openhop_advert` | `/api/stats` `neighbors` | `pubkey`, `contact_type`, `is_repeater`, `zero_hop` | `node_name`, `rssi`, `snr`, `advert_count`, `first_seen`, `last_seen`, `last_seen_age_seconds`, `latitude`, `longitude` |
-| `openhop_radio` | `/api/stats` `radios` + `radio_stack` (one point per radio; air settings inherit from the top-level `radio:` like the Repeater does) | `radio_id`, `radio_type`, `default` | `frequency_hz`, `bandwidth_hz`, `spreading_factor`, `coding_rate`, `tx_power_dbm`, `preamble_length`, `configured` |
+| `openhop_radio` | `/api/stats` `radio_profiles` (each radio's effective air settings); on older Repeaters, `radios` + `radio_stack` with settings inherited from the top-level `radio:` | `radio_id`, `radio_type`, `default` | `frequency_hz`, `bandwidth_hz`, `spreading_factor`, `coding_rate`, `tx_power_dbm`, `preamble_length`, `configured` |
 | `openhop_gps` | `/api/gps` | `state` | fix, satellites, DOP, speed, `latitude`, `longitude`, `altitude_m` |
 | `openhop_identities`, `openhop_acl`, `openhop_rooms`, `openhop_db`, `openhop_mqtt`, `openhop_crc_errors`, `openhop_advert_rate_limit` | matching `/api/*` endpoints | `item` for list payloads | every numeric value, flattened (`a_b_c`) |
 | `openhop_advert_received` | `/api/adverts_by_contact_type` (every advert the Repeater stored) | `pubkey`, `contact_type`, `is_repeater`, `zero_hop`, `new_neighbor` | `node_name`, `rssi`, `snr`, `route_type`, `advert_count`, `first_seen`, `last_seen`, `latitude`, `longitude` |
-| `openhop_noise_floor` | `/api/noise_floor_history` | — | `noise_floor_dbm` (each stored sample) |
-| `openhop_crc_error` | `/api/crc_error_history` | — | `count` (each stored CRC error event) |
+| `openhop_noise_floor` | `/api/noise_floor_history` | `radio_id` (Repeaters with two or more radios) | `noise_floor_dbm` (each stored sample) |
+| `openhop_crc_error` | `/api/crc_error_history` | `radio_id` (Repeaters with two or more radios) | `count` (each stored CRC error event) |
 | `openhop_rrd` | `/api/rrd_data` (imported once) | `resolution` (`1m`, `5m`, `1h`) | `rx_count_per_second`, `tx_count_per_second`, `drop_count_per_second`, `type_N_per_second`, `avg_rssi`, `avg_snr`, `avg_length`, `avg_score`, `neighbor_count` |
 | `openhop_exporter` | the plugin itself | `stream` | lines written, errors, spool size, connection state |
 
@@ -55,8 +56,11 @@ Notes on the schema:
 - **Per-radio data comes from packets.** On a multi-radio Repeater the counters,
   noise floor, radio status and LBT stats in `/api/stats` cover the whole stack (noise
   floor and status are the default radio's). Only packet records say which radio
-  received (`rx_radio_id`) and sent (`tx_radio_id`) them, so the dashboard's
-  **Per radio** row is built from `openhop_packet`.
+  received (`rx_radio_id`) and sent them, so the dashboard's **Per radio** row is
+  built from `openhop_packet`. A forwarded packet can go out on more than one radio;
+  `tx_radio_id` is only the primary one, so TX per radio comes from
+  `openhop_packet_tx`, which has a point for every radio it was sent on. Stored
+  noise-floor and CRC history is also per radio (`radio_id`).
 - **Which radio hears which node comes from adverts.** Only ADVERT packets name
   their sender (`src_pubkey`). **Nodes heard by radio** lists each radio/node pair.
   **Node coverage by radio** has one row per node and a column per radio, and
@@ -140,7 +144,7 @@ Notes on the schema:
    Then import `dashboards/openhop-overview.json`.
 
 **Upgrading from 0.1.x:** 0.2.0 changed the plugin id from `community.influxdb` to
-`rickelobe.influxdb`, so the Repeater treats it as a new plugin. Install 0.2.0, copy
+`rickelobe.influxdb`, so the Repeater treats it as a new plugin. Install 0.2.0 or later, copy
 your settings across, enable it, then disable and remove the old *InfluxDB
 Exporter*. The new id starts with empty cursors and re-imports history on first
 start; that overwrites existing points rather than duplicating them (see
@@ -230,6 +234,14 @@ for the window the Repeater still holds, then re-import it. For example, for the
 
 then run `openhop-influxdb --backfill 168`.
 
+Version 0.2.1 added the `radio_id` tag to `openhop_noise_floor` and `openhop_crc_error`
+on Repeaters with two or more radios (before, two radios' samples taken at the same
+instant overwrote each other). Live data is tagged from the upgrade onwards. A
+re-import of older history would add tagged copies next to the untagged points, so
+on a multi-radio Repeater delete those measurements for the window first, as above
+(`DELETE FROM "openhop_noise_floor" WHERE time > now() - 7d`, and the same for
+`openhop_crc_error`).
+
 ## Reliability
 
 - **Independent streams.** Each stream runs in its own thread with exponential
@@ -241,10 +253,16 @@ then run `openhop-influxdb --backfill 168`.
 - **Packet gaps.** The newest shipped packet timestamp is persisted in
   `state-influxdb.json`. After any disconnect or restart, the plugin backfills the
   gap from `/api/bulk_packets`.
-- **Log resume.** The log stream resumes with `Last-Event-ID` and resynchronises
-  when the Repeater restarts and its log ids reset.
+- **Cursors follow the data.** A resume cursor (packets, history) is written to
+  `state-influxdb.json` only once every point submitted before it moved has been
+  delivered to InfluxDB or written to the spool. If the process is killed with data
+  still in memory, the next start re-fetches it from the Repeater instead of
+  skipping it; anything fetched twice overwrites itself.
+- **Log resume.** The log stream resumes with `Last-Event-ID`. When the Repeater
+  restarts and its log ids reset, it reconnects without one and takes the new buffer.
 - **Clean shutdown.** SIGTERM flushes (or spools) queued data within the plugin
-  manager's 5 s stop budget.
+  manager's 5 s stop budget. A batch whose write is still blocked at that point is
+  spooled as well, so it is replayed on the next start.
 - **Bad config.** Invalid or incomplete config keeps the process alive and reports
   the problem in `runtime.json` and the logs, instead of crash-looping into
   `FAILED`.
@@ -314,7 +332,8 @@ The fake keeps 35 days of packets, 30 days of adverts, 31 days of noise samples 
 a year of RRD data, so the history import can be exercised end to end.
 
 Note: `--dry-run` and `--backfill` never save resume points, so a later service run
-still performs its own first-start import.
+still performs its own first-start import. `--dry-run` also leaves the spool alone:
+batches already spooled stay there for the service to deliver.
 
 ## Licence
 

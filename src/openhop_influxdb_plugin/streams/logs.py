@@ -114,9 +114,12 @@ class LogStream(StreamWorker):
                 if event == "connected":
                     latest = payload.get("latest_id")
                     if isinstance(latest, int) and self.cursor is not None and latest < self.cursor:
-                        # Log ids restart with the Repeater; resume from the new buffer.
-                        self.log.info("Repeater log ids reset; resynchronising")
+                        # Log ids restart with the Repeater. This connection was opened
+                        # with the old Last-Event-ID, which the server keeps filtering
+                        # against, so reconnect without one to get the new buffer.
+                        self.log.info("Repeater log ids reset; reconnecting from the start")
                         self.cursor = None
+                        return True
                     continue
                 if event == "error":
                     raise RuntimeError(f"log stream error: {payload.get('error')}")

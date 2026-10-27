@@ -147,6 +147,13 @@ def import_adverts(ctx: StreamContext, since: float) -> tuple[int, float]:
 # -- noise floor & CRC ---------------------------------------------------------------
 
 
+def _radio_tag(row: dict[str, Any]) -> dict[str, str]:
+    """Rows carry ``radio_id`` on a Repeater with two or more radios. As a tag it keeps
+    radios apart, so samples taken at the same instant do not overwrite each other."""
+    radio_id = row.get("radio_id")
+    return {"radio_id": str(radio_id)} if radio_id not in (None, "") else {}
+
+
 def import_noise_floor(ctx: StreamContext, since: float) -> tuple[int, float]:
     hours = _hours_since(since, time.time())
     total, newest, offset = 0, 0.0, 0
@@ -163,7 +170,12 @@ def import_noise_floor(ctx: StreamContext, since: float) -> tuple[int, float]:
             if ts is None or value is None or ts < since:
                 continue
             points.append(
-                Point("openhop_noise_floor", {"noise_floor_dbm": value}, {}, seconds_to_ns(ts))
+                Point(
+                    "openhop_noise_floor",
+                    {"noise_floor_dbm": value},
+                    _radio_tag(row),
+                    seconds_to_ns(ts),
+                )
             )
             newest = max(newest, ts)
         total += ctx.writer.submit(points)
@@ -188,7 +200,7 @@ def import_crc_errors(ctx: StreamContext, since: float) -> tuple[int, float]:
             Point(
                 "openhop_crc_error",
                 {"count": 1.0 if count is None else count},
-                {},
+                _radio_tag(row),
                 seconds_to_ns(ts),
             )
         )
@@ -335,8 +347,9 @@ class HistoryStream(PollingWorker):
                 continue
             if ctx.stop.is_set():
                 break
-            # Advance only after the whole window shipped; inclusive next time.
-            ctx.state.set(key, max(newest, since))
+            # Advance only after the whole window shipped; inclusive next time. On
+            # disk it moves once the writer has delivered or spooled those points.
+            ctx.state.set(key, max(newest, since), after=ctx.writer.ticket())
             total += count
             if first and count:
                 self.log.info("Imported %d stored %s rows", count, name)
@@ -353,7 +366,7 @@ class HistoryStream(PollingWorker):
                 self.log.info("RRD history not available on this Repeater: %s", exc)
                 count = 0
             if not ctx.stop.is_set():
-                ctx.state.set(RRD_STATE_KEY, True)
+                ctx.state.set(RRD_STATE_KEY, True, after=ctx.writer.ticket())
                 total += count
                 if count:
                     self.log.info("Imported %d RRD history points", count)
@@ -399,7 +412,11 @@ class BackfillRequestWorker(threading.Thread):
                     return
                 backoff = min(MAX_RECONNECT_BACKOFF * 5, backoff * 2)
                 continue
-            self.ctx.state.set(self.STATE_KEY, self.ctx.config.backfill_request_id)
+            self.ctx.state.set(
+                self.STATE_KEY,
+                self.ctx.config.backfill_request_id,
+                after=self.ctx.writer.ticket(),
+            )
             self.ctx.state.save()
             status.ok(self.stream_name, sum(counts.values()), state="done")
             return

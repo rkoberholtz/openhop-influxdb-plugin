@@ -13,7 +13,11 @@ from openhop_influxdb_plugin.streams import packets as packets_mod
 from openhop_influxdb_plugin.streams.base import StreamContext
 from openhop_influxdb_plugin.streams.logs import LogStream, iter_sse, log_to_point
 from openhop_influxdb_plugin.streams.metrics import MetricsStream
-from openhop_influxdb_plugin.streams.packets import PacketStream, packet_to_point
+from openhop_influxdb_plugin.streams.packets import (
+    PacketStream,
+    packet_to_point,
+    packet_tx_points,
+)
 from openhop_influxdb_plugin.streams.snapshots import (
     SnapshotStream,
     advert_points,
@@ -277,16 +281,21 @@ def test_log_stream_resets_cursor_after_repeater_restart(ctx, monkeypatch):
         "data: " + json.dumps({"type": "log", "entry": entry}),
         "",
     ]
-    requested = {}
+    requests = []
 
     def stream_fn(path, headers, read_timeout):
-        requested.update(path=path, headers=headers)
+        requests.append(dict(headers))
         return FakeSSE(lines)
 
     monkeypatch.setattr(c.api, "stream", stream_fn)
+    # The server filters this connection against the stale id, so drop it at once...
+    assert stream.run_once() is True
+    assert requests == [{"Last-Event-ID": "500"}]
+    assert stream.cursor is None and c.writer.points == []
+    # ...and reconnect without Last-Event-ID to receive the new buffer.
     with pytest.raises(RuntimeError, match="ended"):
         stream.run_once()
-    assert requested["headers"] == {"Last-Event-ID": "500"}
+    assert requests[1] == {}
     assert stream.cursor == 3
     assert [p.fields["message"] for p in c.writer.points] == ["m"]
 
@@ -368,3 +377,50 @@ def test_radio_points_single_radio_uses_stack_id():
     assert point.fields["frequency_hz"] == 869618000.0
     assert radio_points({}, 5)[0].tags["radio_id"] == "radio0"
     assert radio_points(None, 5) == []
+
+
+def _forwarded(**extra):
+    return {"timestamp": 100.0, "type": 5, "transmitted": 1, "airtime_ms": 50, **extra}
+
+
+def test_tx_fanout_gives_one_point_per_egress_radio():
+    for ids in (["SP0.0", "SP0.1"], '["SP0.0", "SP0.1"]'):
+        record = _forwarded(tx_radio_id="SP0.0", tx_radio_ids=ids)
+        points = packet_tx_points(record)
+        assert [p.tags["radio_id"] for p in points] == ["SP0.0", "SP0.1"]
+        assert all(p.measurement == "openhop_packet_tx" for p in points)
+        assert len({encode(p, {}) for p in points}) == 2  # distinct series, no overwrite
+        packet = packet_to_point(record, include_payload=False, include_raw=False)
+        assert packet.fields["tx_radio_ids"] == "SP0.0,SP0.1"
+        assert packet.fields["tx_radio_count"] == 2.0
+
+
+def test_tx_fanout_falls_back_to_primary_radio():
+    assert [p.tags["radio_id"] for p in packet_tx_points(_forwarded(tx_radio_id="SP0.1"))] == [
+        "SP0.1"
+    ]
+    assert packet_tx_points(_forwarded(transmitted=0, tx_radio_ids=["SP0.0"])) == []
+    assert packet_tx_points(_forwarded()) == []  # single radio: no ids at all
+
+
+def test_radio_points_prefer_effective_profiles():
+    stats = {
+        "config": {"radio": {"frequency": 1, "spreading_factor": 1}},
+        "radio_stack": {"radio_ids": ["SP0.0", "SP0.1"], "default_radio": "SP0.1"},
+        "radios": [{"id": "SP0.0", "radio": {"frequency": 869525000}}, {"id": "SP0.1"}],
+        "radio_profiles": [
+            {"radio_id": "SP0.0", "radio_type": "sx1262", "frequency_hz": 869525000,
+             "bandwidth_hz": 62500, "spreading_factor": 8, "coding_rate": 8,
+             "preamble_length": 17, "tx_power": 22},
+            {"radio_id": "SP0.1", "radio_type": "sx1262", "frequency_hz": 869618000,
+             "bandwidth_hz": 62500, "spreading_factor": 8, "coding_rate": 8,
+             "preamble_length": 17, "tx_power": None},
+        ],
+    }
+    points = {p.tags["radio_id"]: p for p in radio_points(stats, 5)}
+    # SP0.0 overrides only its frequency; the inherited settings come from the profile.
+    assert points["SP0.0"].fields["spreading_factor"] == 8.0
+    assert points["SP0.0"].fields["bandwidth_hz"] == 62500.0
+    assert points["SP0.0"].fields["tx_power_dbm"] == 22.0
+    assert "tx_power_dbm" not in points["SP0.1"].fields
+    assert points["SP0.1"].tags["default"] == "true"

@@ -5,6 +5,7 @@ import threading
 import pytest
 
 from openhop_influxdb_plugin.config import ConfigError, parse_config, parse_hours
+from openhop_influxdb_plugin.lineprotocol import encode
 from openhop_influxdb_plugin.main import main
 from openhop_influxdb_plugin.repeater_api import RepeaterAPI
 from openhop_influxdb_plugin.state import PersistentState
@@ -16,6 +17,8 @@ from openhop_influxdb_plugin.streams.history import (
     BackfillRequestWorker,
     HistoryStream,
     cursor_key,
+    import_crc_errors,
+    import_noise_floor,
     rrd_points,
     run_backfill,
 )
@@ -254,3 +257,22 @@ def test_rrd_failure_is_retried_but_missing_endpoint_is_not(ctx, repeater, monke
     errors.append(RepeaterAPIError("missing", 404))
     HistoryStream(c2).poll()
     assert c2.state.get(RRD_STATE_KEY) is True  # 404: endpoint absent, stop asking
+
+
+def test_noise_floor_and_crc_keep_radio_id(ctx, monkeypatch):
+    c = ctx()
+    rows = [
+        {"timestamp": NOW - 60, "noise_floor_dbm": -110.0, "radio_id": "SP0.0", "count": 1},
+        {"timestamp": NOW - 60, "noise_floor_dbm": -104.0, "radio_id": "SP0.1", "count": 2},
+    ]
+    monkeypatch.setattr(c.api, "get", lambda path, params=None: {"history": rows})
+    for importer, measurement in (
+        (import_noise_floor, "openhop_noise_floor"),
+        (import_crc_errors, "openhop_crc_error"),
+    ):
+        c.writer.points.clear()
+        importer(c, 0.0)
+        points = _by(c.writer.points, measurement)
+        assert [p.tags for p in points] == [{"radio_id": "SP0.0"}, {"radio_id": "SP0.1"}]
+        # Same timestamp, different radios: two series, so neither overwrites the other.
+        assert len({encode(p, {}).rsplit(" ", 2)[0] for p in points}) == 2

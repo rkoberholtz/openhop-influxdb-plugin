@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "openhop-influxdb-plugin"
-version = "0.2.0"
+version = "0.2.1"
 description = "openHop Repeater plugin that pushes metrics, packets, logs and snapshots to InfluxDB"
 readme = "README.md"
 requires-python = ">=3.10"

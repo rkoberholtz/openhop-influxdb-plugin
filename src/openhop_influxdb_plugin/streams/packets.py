@@ -103,6 +103,54 @@ def _advert_pubkey(type_id: str | None, payload: Any) -> str | None:
     return key
 
 
+def tx_radio_ids(record: dict[str, Any]) -> list[str]:
+    """Every radio a forwarded packet went out on.
+
+    A Repeater with several radios can send one packet on more than one of them;
+    ``tx_radio_ids`` lists them all (a list, or JSON text from the database) and
+    ``tx_radio_id`` is only the primary one. Rows from before fan-out have just the
+    scalar.
+    """
+    if _flag(record.get("transmitted")) != "true":
+        return []
+    ids = record.get("tx_radio_ids")
+    if isinstance(ids, str):
+        try:
+            ids = json.loads(ids)
+        except ValueError:
+            ids = None
+    if isinstance(ids, list):
+        found = list(dict.fromkeys(str(i) for i in ids if i not in (None, "")))
+        if found:
+            return found
+    return [str(record["tx_radio_id"])] if record.get("tx_radio_id") else []
+
+
+def packet_tx_points(record: dict[str, Any]) -> list[Point]:
+    """One ``openhop_packet_tx`` point per radio the packet was transmitted on."""
+    ts = record.get("timestamp")
+    if not isinstance(ts, (int, float)):
+        return []
+    type_id, type_name = _type_tag(record.get("type"), PAYLOAD_TYPES)
+    fields: dict[str, Any] = {"sent": 1.0}
+    for key in ("airtime_ms", "tx_delay_ms", "length"):
+        value = record.get(key)
+        if isinstance(value, (int, float)) and not isinstance(value, bool):
+            fields[key] = float(value)
+    if record.get("packet_hash"):
+        fields["packet_hash"] = str(record["packet_hash"])
+    tags = {"type": type_id, "type_name": type_name}
+    return [
+        Point(
+            measurement="openhop_packet_tx",
+            tags={k: v for k, v in {**tags, "radio_id": rid}.items() if v},
+            fields=fields,
+            time_ns=seconds_to_ns(ts),
+        )
+        for rid in tx_radio_ids(record)
+    ]
+
+
 def packet_to_point(
     record: dict[str, Any], *, include_payload: bool, include_raw: bool
 ) -> Point | None:
@@ -148,6 +196,10 @@ def packet_to_point(
         fields["original_path"] = ",".join(original)
     if forwarded:
         fields["forwarded_path"] = ",".join(forwarded)
+    egress = tx_radio_ids(record)
+    if egress:
+        fields["tx_radio_ids"] = ",".join(egress)
+        fields["tx_radio_count"] = float(len(egress))
     if include_payload and record.get("payload"):
         fields["payload"] = str(record["payload"])
     if include_raw and record.get("raw_packet"):
@@ -229,6 +281,7 @@ class PacketStream(StreamWorker):
             if point is None:
                 continue
             points.append(point)
+            points.extend(packet_tx_points(record))
             newest = max(newest, float(record["timestamp"]))
         count = self.ctx.writer.submit(points)
         if advance and points:
@@ -238,7 +291,8 @@ class PacketStream(StreamWorker):
     def _advance(self, ts: float) -> None:
         if self.last_ts is None or ts > self.last_ts:
             self.last_ts = ts
-            self.ctx.state.set(STATE_KEY, ts)
+            # Persisted only once everything submitted so far is delivered or spooled.
+            self.ctx.state.set(STATE_KEY, ts, after=self.ctx.writer.ticket())
         if time.monotonic() - self._last_saved > 30:
             self.ctx.state.save()
             self._last_saved = time.monotonic()

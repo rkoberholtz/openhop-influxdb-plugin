@@ -156,3 +156,52 @@ def test_v1_token_auth_header(make_config, influx, tmp_path):
     w = _writer(make_config, influx, tmp_path, influx_version="v1", influx_token="user:pass")
     assert w._deliver(b"m v=1 1", 1) is Outcome.OK
     assert influx.writes[0][2]["Authorization"] == "Token user:pass"
+
+
+def test_dry_run_leaves_existing_spool_alone(make_config, tmp_path):
+    spool = Spool(tmp_path / "spool", 1024 * 1024)
+    spool.put(b"spooled v=1 1")
+    out = io.StringIO()
+    w = InfluxWriter(make_config(), spool, dry_run=True, out=out)
+    w.submit([Point("m", {"v": 1}, {}, 1)])
+    w._cycle()
+    w.submit([Point("m", {"v": 2}, {}, 2)])
+    w.close()
+    assert out.getvalue() == "m v=1.0 1\nm v=2.0 2\n"
+    # The real service still has the spooled batch to deliver, and nothing was added.
+    reopened = Spool(tmp_path / "spool", 1024 * 1024)
+    assert reopened.stats()[0] == 1
+    assert reopened.oldest()[1] == b"spooled v=1 1"
+
+
+def test_durable_waits_for_delivery_or_spool(make_config, influx, tmp_path):
+    w = _writer(make_config, influx, tmp_path)
+    w.submit([Point("m", {"v": i}, {}, i) for i in range(3)])
+    assert (w.ticket(), w.durable()) == (3, 0)
+    w._take_batch()  # in flight: taken off the queue but not yet safe
+    assert w.durable() == 0
+
+    w = _writer(make_config, influx, tmp_path)
+    influx.responses = [503]
+    w.submit([Point("m", {"v": 1}, {}, 1)])
+    w._cycle()
+    assert w.spool.stats()[0] == 1 and w.durable() == w.ticket() == 1
+
+
+def test_close_spools_batch_stuck_in_flight(make_config, influx, tmp_path):
+    w = _writer(make_config, influx, tmp_path, batch_size=1)  # write at once
+    influx.hold = True
+    w.submit([Point("m", {"v": 1}, {}, 1)])
+    w.start()
+    assert influx.arrived.wait(5)
+    w.close(timeout=0.4)  # the write is still blocked inside InfluxDB
+    assert w.spool.stats()[0] == 1
+    assert w.durable() == w.ticket() == 1
+
+    # The next process replays the spooled copy.
+    influx.hold = False
+    influx.release.set()
+    w2 = _writer(make_config, influx, tmp_path)
+    w2._cycle()
+    assert w2.spool.stats()[0] == 0
+    assert "m v=1.0 1" in influx.lines

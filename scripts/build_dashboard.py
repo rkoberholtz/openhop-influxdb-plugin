@@ -177,8 +177,10 @@ panel("table", "Radios", [target(
 # Packet records carry the receiving and transmitting radio, so these panels split
 # traffic by radio. The Repeater's counters, noise floor and LBT stats are totals
 # for the whole stack and cannot be split this way.
+# A forwarded packet can go out on several radios; openhop_packet_tx has one point
+# per radio it was sent on, so TX counts include every egress, not just the primary.
 RX = f'{R} AND "rx_radio_id" =~ /^$radio$/'
-TX = f'{R} AND "tx_radio_id" =~ /^$radio$/'
+TX = f'{R} AND "radio_id" =~ /^$radio$/'
 row("Per radio")
 panel("table", "Radio summary", [
     target(f'SELECT count("rssi") AS "received", mean("rssi") AS "mean RSSI (dBm)", '
@@ -211,9 +213,9 @@ panel("timeseries", "Received by radio", [target(
     'GROUP BY time($__interval), "rx_radio_id" fill(0)', alias="$tag_rx_radio_id")],
     0, 12, extra=bars())
 panel("timeseries", "Transmitted by radio", [target(
-    f'SELECT count("rssi") FROM "openhop_packet" WHERE {TX} AND "transmitted" = \'true\' '
-    'AND $timeFilter GROUP BY time($__interval), "tx_radio_id" fill(0)',
-    alias="$tag_tx_radio_id")], 12, 12, extra=bars())
+    f'SELECT count("sent") FROM "openhop_packet_tx" WHERE {TX} '
+    'AND $timeFilter GROUP BY time($__interval), "radio_id" fill(0)',
+    alias="$tag_radio_id")], 12, 12, extra=bars())
 panel("timeseries", "RSSI by radio", [target(
     f'SELECT mean("rssi") FROM "openhop_packet" WHERE {RX} AND $timeFilter '
     'GROUP BY time($__interval), "rx_radio_id" fill(none)', alias="$tag_rx_radio_id")],
@@ -526,9 +528,11 @@ panel("timeseries", "Long-term RF (RRD)", [target(
     'SELECT mean("avg_rssi") AS "avg RSSI (dBm)", mean("avg_snr") AS "avg SNR (dB)" '
     f'FROM "openhop_rrd" WHERE {R} AND $timeFilter GROUP BY time($__interval) fill(none)')],
     12, 12)
+# Noise-floor and CRC history carry radio_id on a Repeater with two or more radios.
 panel("timeseries", "Noise floor samples", [target(
-    'SELECT mean("noise_floor_dbm") AS "noise floor" FROM "openhop_noise_floor" '
-    f"WHERE {R} AND $timeFilter GROUP BY time($__interval) fill(none)")], 0, 8, unit="dBm")
+    'SELECT mean("noise_floor_dbm") FROM "openhop_noise_floor" '
+    f'WHERE {R} AND $timeFilter GROUP BY time($__interval), "radio_id" fill(none)',
+    alias="noise floor $tag_radio_id")], 0, 8, unit="dBm")
 panel("timeseries", "Adverts received by contact type", [target(
     f'SELECT count("last_seen") FROM "openhop_advert_received" WHERE {R} AND $timeFilter '
     'GROUP BY time($__interval), "contact_type" fill(0)', alias="$tag_contact_type")],
@@ -537,7 +541,7 @@ panel("timeseries", "Adverts received by contact type", [target(
         "overrides": []}})
 panel("timeseries", "CRC errors", [target(
     f'SELECT sum("count") FROM "openhop_crc_error" WHERE {R} AND $timeFilter '
-    "GROUP BY time($__interval) fill(0)", alias="CRC errors")], 16, 8,
+    'GROUP BY time($__interval), "radio_id" fill(0)', alias="CRC errors $tag_radio_id")], 16, 8,
     extra={"fieldConfig": {"defaults": {"custom": {"drawStyle": "bars", "fillOpacity": 80}},
                            "overrides": []}})
 

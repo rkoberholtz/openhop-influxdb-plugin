@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "openhop-influxdb-plugin"
-version = "0.1.6"
+version = "0.2.0"
 description = "openHop Repeater plugin that pushes metrics, packets, logs and snapshots to InfluxDB"
 readme = "README.md"
 requires-python = ">=3.10"
@@ -33,7 +33,7 @@ where = ["src"]
 "openhop_influxdb_plugin.vendor.prometheus_collectors" = ["LICENSE", "PROVENANCE.md"]
 
 [tool.setuptools.data-files]
-"share/openhop/plugins/community.influxdb" = [
+"share/openhop/plugins/rickelobe.influxdb" = [
   "openhop-plugin.json",
   "config.default.json",
 ]

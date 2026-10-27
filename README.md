@@ -18,7 +18,7 @@ openHop Repeater ──REST /api/*────────► metrics     (every
 
 | Plugin id | Entrypoint | Distribution |
 | --- | --- | --- |
-| `community.influxdb` | `openhop-influxdb` | `openhop-influxdb-plugin` |
+| `rickelobe.influxdb` | `openhop-influxdb` | `openhop-influxdb-plugin` |
 
 ## What is shipped
 
@@ -132,12 +132,19 @@ Notes on the schema:
    ```
 
 4. **Enable** the plugin. Check **Logs** and the runtime status
-   (`GET /api/plugins/runtime?id=community.influxdb`). Each stream should show
+   (`GET /api/plugins/runtime?id=rickelobe.influxdb`). Each stream should show
    `running` and the writer should show `lines_written` increasing.
 5. In Grafana, add an **InfluxDB** data source using the *InfluxQL* query language
    (database = your bucket or 1.x database; for 1.x with auth, set user and
    password; for v2, add header `Authorization: Token <read token>`).
    Then import `dashboards/openhop-overview.json`.
+
+**Upgrading from 0.1.x:** 0.2.0 changed the plugin id from `community.influxdb` to
+`rickelobe.influxdb`, so the Repeater treats it as a new plugin. Install 0.2.0, copy
+your settings across, enable it, then disable and remove the old *InfluxDB
+Exporter*. The new id starts with empty cursors and re-imports history on first
+start; that overwrites existing points rather than duplicating them (see
+[Importing history](#importing-history)).
 
 The plugin and Repeater usually run on the same host, so the default `repeater_url`
 of `http://127.0.0.1:8000` works. In the Docker image this also holds, because the
@@ -206,7 +213,7 @@ tags, so InfluxDB overwrites them instead of duplicating. Two ways:
 - From the Repeater UI (no shell needed): in the plugin's **Settings**, set
   `backfill_request_id` to any new value (for example today's date), optionally set
   `backfill_hours`, and save with restart. The import runs once in the background;
-  `GET /api/plugins/runtime?id=community.influxdb` shows `backfill` → `done`.
+  `GET /api/plugins/runtime?id=rickelobe.influxdb` shows `backfill` → `done`.
 - From a shell: `openhop-influxdb --backfill` (everything) or `--backfill 72`
   (last 72 hours). It flushes and exits; the running service's cursors are untouched.
 
@@ -268,6 +275,17 @@ git clone --no-checkout https://github.com/openhop-dev/openhop_repeater.git repe
 git -C repeater-source checkout --detach 13eb8b2ea8b1cdb4a07ed6e282dc99e3aa8a5a8b
 PYTHONPATH=repeater-source .venv/bin/python scripts/validate_wheel.py dist/*.whl
 ```
+
+### Releasing
+
+The openHop plugin catalogue only accepts wheels from a GitHub Release, so releases
+are cut on the GitHub mirror. Set the same version in `pyproject.toml`,
+`openhop-plugin.json` and `src/openhop_influxdb_plugin/__init__.py`, commit, then
+tag `v<version>` and push the tag to GitHub. `.github/workflows/release.yml` checks
+the tag against all three versions, tests, builds and validates the wheel, and
+publishes it on the release. The job summary lists the `source_revision`,
+`wheel_url` and `sha256` (of the downloaded public asset) for the catalogue entry.
+Never replace an asset on a published release; release a new version instead.
 
 ### Local InfluxDB + Grafana
 

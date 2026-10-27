@@ -1,0 +1,73 @@
+# GitHub only: Gitea runs .gitea/workflows and ignores this directory.
+# Pushing a v<version> tag builds the wheel and publishes it on a GitHub Release,
+# which is where the openHop plugin catalogue requires wheels to live.
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+env:
+  REPEATER_BASELINE: 13eb8b2ea8b1cdb4a07ed6e282dc99e3aa8a5a8b
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Install
+        run: python -m pip install -e '.[dev]'
+      - name: Tag matches every version string
+        run: |
+          tag="${GITHUB_REF_NAME#v}"
+          pyproject="$(python -c 'import tomllib; print(tomllib.load(open("pyproject.toml", "rb"))["project"]["version"])')"
+          manifest="$(python -c 'import json; print(json.load(open("openhop-plugin.json"))["version"])')"
+          module="$(python -c 'import openhop_influxdb_plugin as m; print(m.__version__)')"
+          echo "tag=$tag pyproject=$pyproject manifest=$manifest module=$module"
+          test "$tag" = "$pyproject" && test "$tag" = "$manifest" && test "$tag" = "$module"
+      - name: Lint
+        run: ruff check src tests scripts
+      - name: Test
+        run: pytest -q -rs
+      - name: Build wheel
+        run: |
+          python -m build --wheel
+          test "$(ls dist/*.whl | wc -l)" -eq 1
+      - name: Validate wheel with the Repeater plugin parser
+        run: |
+          git clone --no-checkout https://github.com/openhop-dev/openhop_repeater.git repeater-source
+          git -C repeater-source checkout --detach "$REPEATER_BASELINE"
+          PYTHONPATH=repeater-source python scripts/validate_wheel.py dist/*.whl
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          wheel="$(ls dist/*.whl)"
+          sha="$(sha256sum "$wheel" | cut -d' ' -f1)"
+          gh release create "$GITHUB_REF_NAME" "$wheel" \
+            --title "$GITHUB_REF_NAME" \
+            --notes "Wheel: \`$(basename "$wheel")\`
+          sha256: \`$sha\`
+          source_revision: \`$GITHUB_SHA\`"
+      - name: Catalogue values from the published wheel
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          name="$(basename dist/*.whl)"
+          url="https://github.com/$GITHUB_REPOSITORY/releases/download/$GITHUB_REF_NAME/$name"
+          curl -fsSL -o published.whl "$url"
+          sha="$(sha256sum published.whl | cut -d' ' -f1)"
+          {
+            echo '```json'
+            echo "\"source_revision\": \"$GITHUB_SHA\","
+            echo "\"version\": \"${GITHUB_REF_NAME#v}\","
+            echo "\"wheel_url\": \"$url\","
+            echo "\"sha256\": \"$sha\""
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"

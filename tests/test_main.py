@@ -57,7 +57,7 @@ def test_once_persists_packet_cursor(tmp_path, repeater, influx):
 
 def _spawn(tmp_path):
     env = dict(
-        os.environ, OPENHOP_PLUGIN_DATA=str(tmp_path), OPENHOP_PLUGIN_ID="community.influxdb"
+        os.environ, OPENHOP_PLUGIN_DATA=str(tmp_path), OPENHOP_PLUGIN_ID="rickelobe.influxdb"
     )
     return subprocess.Popen(
         [sys.executable, "-m", "openhop_influxdb_plugin.main"],

@@ -15,7 +15,7 @@ from zipfile import ZipFile
 from repeater.plugins.manifest import load_manifest_from_wheel
 from repeater.plugins.storage import PluginStorage
 
-PLUGIN_ID = "community.influxdb"
+PLUGIN_ID = "rickelobe.influxdb"
 ENTRYPOINT = "openhop-influxdb"
 
 wheel = Path(sys.argv[1])

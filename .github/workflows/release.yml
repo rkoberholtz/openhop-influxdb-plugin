@@ -31,6 +31,8 @@ jobs:
           module="$(python -c 'import openhop_influxdb_plugin as m; print(m.__version__)')"
           echo "tag=$tag pyproject=$pyproject manifest=$manifest module=$module"
           test "$tag" = "$pyproject" && test "$tag" = "$manifest" && test "$tag" = "$module"
+      - name: Changelog has an entry for this version
+        run: python scripts/changelog.py check "$GITHUB_REF_NAME"
       - name: Lint
         run: ruff check src tests scripts
       - name: Test
@@ -50,11 +52,18 @@ jobs:
         run: |
           wheel="$(ls dist/*.whl)"
           sha="$(sha256sum "$wheel" | cut -d' ' -f1)"
+          {
+            python scripts/changelog.py notes "$GITHUB_REF_NAME"
+            echo
+            echo "---"
+            echo
+            echo "Wheel: \`$(basename "$wheel")\`"
+            echo "sha256: \`$sha\`"
+            echo "source_revision: \`$GITHUB_SHA\`"
+          } > release-notes.md
           gh release create "$GITHUB_REF_NAME" "$wheel" \
             --title "$GITHUB_REF_NAME" \
-            --notes "Wheel: \`$(basename "$wheel")\`
-          sha256: \`$sha\`
-          source_revision: \`$GITHUB_SHA\`"
+            --notes-file release-notes.md
       - name: Catalogue values from the published wheel
         env:
           GH_TOKEN: ${{ github.token }}

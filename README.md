@@ -308,10 +308,12 @@ PYTHONPATH=repeater-source .venv/bin/python scripts/validate_wheel.py dist/*.whl
 
 The openHop plugin catalogue only accepts wheels from a GitHub Release, so releases
 are cut on the GitHub mirror. Set the same version in `pyproject.toml`,
-`openhop-plugin.json` and `src/openhop_influxdb_plugin/__init__.py`, commit, then
+`openhop-plugin.json` and `src/openhop_influxdb_plugin/__init__.py`, and turn the
+`## [Unreleased]` notes in `CHANGELOG.md` into `## [<version>] - <date>`. The test
+suite fails while the current version has no dated changelog entry. Commit, then
 tag `v<version>` and push the tag to GitHub. `.github/workflows/release.yml` checks
-the tag against all three versions, tests, builds and validates the wheel, and
-publishes it on the release. The job summary lists the `source_revision`,
+the tag against all three versions and the changelog, tests, builds and validates
+the wheel, and publishes it on the release with that changelog entry as the notes. The job summary lists the `source_revision`,
 `wheel_url` and `sha256` (of the downloaded public asset) for the catalogue entry.
 Never replace an asset on a published release; release a new version instead.
 

@@ -5,6 +5,8 @@ from openhop_influxdb_plugin.lineprotocol import Point
 from openhop_influxdb_plugin.spool import Spool
 from openhop_influxdb_plugin.writer import InfluxWriter, Outcome
 
+from .conftest import unwritable_spool
+
 
 def _writer(make_config, influx, tmp_path, **overrides):
     cfg = make_config(influx_url=influx.url, **overrides)
@@ -211,18 +213,48 @@ def test_failed_spool_write_keeps_batch_for_retry(make_config, influx, tmp_path)
     w = _writer(make_config, influx, tmp_path)
     influx.responses = [503]
     w.submit([Point("m", {"v": 1}, {}, 1)])
-    (tmp_path / "spool").chmod(0o500)
-    try:
+    with unwritable_spool(tmp_path / "spool"):
         w._cycle()  # not delivered and not spooled
         assert w.durable() == 0 and w.ticket() == 1
         w.submit([Point("m", {"v": 2}, {}, 2)])
         w._cycle()  # still in backoff, spool still failing: nothing new is taken
         assert w.durable() == 0 and w.queued() == 1
-    finally:
-        (tmp_path / "spool").chmod(0o700)
 
     w._cycle()  # spool works again: the held batch goes first, then the queue
     assert w.spool.stats()[0] == 2 and w.durable() == w.ticket() == 2
     w._backoff_until = 0
     w._cycle()
     assert influx.lines == ["m v=1.0 1", "m v=2.0 2"]
+
+
+def test_queue_overflow_never_counts_as_safe(make_config, influx, tmp_path):
+    w = _writer(make_config, influx, tmp_path, batch_size=5000)
+    w.submit(Point("m", {"v": i}, {}, i) for i in range(w.max_queue + 5))
+    assert w.lines_dropped_queue == 5
+    w._cycle()  # everything still queued is delivered...
+    assert w.queued() == 0 and len(influx.lines) == w.max_queue
+    # ...but the 5 dropped lines were never delivered, so nothing after them is safe.
+    assert w.durable() == 0
+    w.submit([Point("m", {"v": 1}, {}, 1)])
+    w._cycle()
+    assert w.durable() == 0
+
+
+def test_disabled_spool_keeps_undelivered_batch(make_config, influx, tmp_path):
+    cfg = make_config(influx_url=influx.url)
+    w = InfluxWriter(cfg, Spool(tmp_path / "spool", 0))
+    influx.responses = [503]
+    w.submit([Point("m", {"v": 1}, {}, 1)])
+    w._cycle()  # Influx down and nowhere to spool: the batch waits in memory
+    assert w.durable() == 0 and w.ticket() == 1
+    w.close(timeout=0.5)  # still in backoff at shutdown: stays unresolved
+    assert w.durable() == 0
+
+    w = InfluxWriter(cfg, Spool(tmp_path / "spool", 0))
+    influx.responses = [503]
+    w.submit([Point("m", {"v": 1}, {}, 1)])
+    w._cycle()
+    w._backoff_until = 0
+    w._cycle()  # Influx is back: the held batch is delivered
+    assert w.durable() == w.ticket() == 1
+    assert influx.lines == ["m v=1.0 1"]

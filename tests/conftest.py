@@ -1,10 +1,12 @@
 from __future__ import annotations
 
+import contextlib
 import gzip
 import json
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
 import pytest
@@ -318,3 +320,18 @@ def make_config():
         return parse_config(raw)
 
     return factory
+
+
+@contextlib.contextmanager
+def unwritable_spool(directory):
+    """Make writes into a spool directory fail, even for root (CI containers run as
+    root, which ignores permission bits): a plain file takes the directory's place."""
+    directory = Path(directory)
+    aside = directory.with_name(directory.name + ".aside")
+    directory.rename(aside)
+    directory.write_text("")
+    try:
+        yield
+    finally:
+        directory.unlink()
+        aside.rename(directory)

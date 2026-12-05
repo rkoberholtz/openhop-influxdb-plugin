@@ -183,7 +183,7 @@ plugin manager runs in the same container.
 | `include_locations` | `true` | Ship GPS and advert coordinates |
 | `batch_size` | `5000` | Max lines per InfluxDB write |
 | `flush_interval_seconds` | `5` | Max time lines wait before being written |
-| `spool_max_mb` | `50` | Disk spool cap for undeliverable batches (0 disables spooling) |
+| `spool_max_mb` | `50` | Disk spool cap for undeliverable batches. When it is full the oldest batch is discarded and its data is lost, so size it for the longest InfluxDB outage you want to ride out. 0 disables spooling: undelivered data then waits in memory and is fetched again after a restart |
 
 Restart the plugin after changing settings (the Settings dialog can do this).
 
@@ -257,7 +257,17 @@ on a multi-radio Repeater delete those measurements for the window first, as abo
   `state-influxdb.json` only once every point submitted before it moved has been
   delivered to InfluxDB or written to the spool. If the process is killed with data
   still in memory, the next start re-fetches it from the Repeater instead of
-  skipping it; anything fetched twice overwrites itself.
+  skipping it; anything fetched twice overwrites itself. The same holds when a
+  batch can neither be delivered nor spooled (spool disabled, disk full or
+  unwritable): it stays in memory and is retried, and the cursors stay behind it.
+  If the in-memory queue ever overflows, the cursors stop advancing until the next
+  start, which fetches the dropped data again.
+- **Crash-safe files.** Spool files and `state-influxdb.json` are flushed to disk
+  (`fsync`) before they replace anything, so a power cut cannot leave a cursor
+  pointing past spooled data that never reached the disk.
+- **Spool cap.** Data discarded because the spool reached `spool_max_mb` is lost
+  for good (its cursors had already moved on). The plugin logs an error when that
+  happens, and `spool_batches_dropped` in the runtime status counts it.
 - **Log resume.** The log stream resumes with `Last-Event-ID`. When the Repeater
   restarts and its log ids reset, it reconnects without one and takes the new buffer.
 - **Clean shutdown.** SIGTERM flushes (or spools) queued data within the plugin

@@ -3,10 +3,11 @@ from __future__ import annotations
 import bisect
 import gzip
 import logging
-import os
 import threading
 import time
 from pathlib import Path
+
+from .fsutil import atomic_write
 
 logger = logging.getLogger(__name__)
 
@@ -39,6 +40,8 @@ class Spool:
         return self.max_bytes > 0
 
     def _load(self) -> None:
+        for stale in self.directory.glob("*.lp.gz.tmp"):  # a write cut short by a crash
+            stale.unlink(missing_ok=True)
         for path in self.directory.glob("*.lp.gz"):
             try:
                 size = path.stat().st_size
@@ -61,36 +64,31 @@ class Spool:
         self._forget(name)
         (self.directory / name).unlink(missing_ok=True)
 
-    def put(self, body: bytes) -> bool:
+    def put(self, body: bytes) -> None:
+        """Store a batch durably; raises OSError if it could not be written."""
         if not self.enabled:
-            self.dropped_batches += 1
-            return False
+            raise OSError("spooling is disabled (spool_max_mb is 0)")
         with self._lock:
             self._seq += 1
             name = f"{time.time_ns():020d}-{self._seq:06d}.lp.gz"
             data = gzip.compress(body)
-            tmp = self.directory / (name + ".tmp")
-            try:
-                tmp.write_bytes(data)
-                os.replace(tmp, self.directory / name)
-            except OSError:
-                try:
-                    tmp.unlink(missing_ok=True)
-                except OSError:
-                    pass
-                raise
+            atomic_write(self.directory / name, data)
             self._sizes[name] = len(data)
             self._total += len(data)
             bisect.insort(self._names, name)
             self._enforce_cap()
-        return True
 
     def _enforce_cap(self) -> None:
         while self._names and self._total > self.max_bytes:
             oldest = self._names[0]
             self._discard(oldest)
             self.dropped_batches += 1
-            logger.warning("Spool over %d bytes; discarded oldest batch %s", self.max_bytes, oldest)
+            logger.error(
+                "Spool over %d bytes; discarded oldest batch %s. Its data is lost; raise "
+                "spool_max_mb to ride out longer InfluxDB outages",
+                self.max_bytes,
+                oldest,
+            )
 
     def oldest(self) -> tuple[Path, bytes] | None:
         with self._lock:

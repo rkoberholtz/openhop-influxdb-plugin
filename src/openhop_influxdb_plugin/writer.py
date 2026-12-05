@@ -35,9 +35,12 @@ class InfluxWriter:
     to which every line has been delivered, rejected, or written to the spool, so
     resume cursors can be persisted only once the data behind them is safe.
 
-    A batch that could neither be delivered nor spooled (the spool write failed) stays
-    in flight and is retried before anything new is taken, so ``durable()`` cannot
-    pass it.
+    A batch that could neither be delivered nor spooled (the spool write failed, or
+    spooling is disabled) stays in flight and is retried before anything new is
+    taken, so ``durable()`` cannot pass it. Lines dropped because the queue
+    overflowed are never safe: ``durable()`` stays below the first of them for the
+    rest of the process, so the cursors on disk keep pointing before the loss and
+    the next start fetches that data again.
     """
 
     def __init__(
@@ -63,6 +66,7 @@ class InfluxWriter:
         self._batch_ids = 0
         self._inflight: dict[int, tuple[int, bytes]] = {}  # batch -> (first seq, body)
         self._held: deque[int] = deque()  # in-flight batches whose spool write failed
+        self._lost_from: int | None = None  # first sequence number dropped on overflow
         self._cond = threading.Condition()
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
@@ -92,7 +96,13 @@ class InfluxWriter:
             for _ in range(max(0, overflow)):
                 self._queue.popleft()
             if overflow > 0:
-                self._taken += overflow  # lost; counted, never waited for
+                if self._lost_from is None:
+                    self._lost_from = self._taken + 1
+                    logger.error(
+                        "Writer queue full; dropping the oldest lines. Resume cursors stay "
+                        "where they are until restart, which fetches that data again"
+                    )
+                self._taken += overflow  # lost: durable() never passes them
                 self.lines_dropped_queue += overflow
             if len(self._queue) >= self.batch_size:
                 self._cond.notify()
@@ -110,9 +120,12 @@ class InfluxWriter:
     def durable(self) -> int:
         """Every line up to this sequence number is delivered, rejected or spooled."""
         with self._cond:
+            done = self._taken
             if self._inflight:
-                return min(first for first, _ in self._inflight.values()) - 1
-            return self._taken
+                done = min(first for first, _ in self._inflight.values()) - 1
+            if self._lost_from is not None:
+                done = min(done, self._lost_from - 1)
+            return done
 
     # -- lifecycle -----------------------------------------------------------
 
@@ -193,10 +206,12 @@ class InfluxWriter:
         if self.dry_run:
             return True  # dry runs never touch the real spool
         try:
-            self.spool.put(body)  # a disabled spool drops by design: that is resolved
+            self.spool.put(body)
         except OSError as exc:
-            self.last_error = f"Could not write to the spool: {exc}"
-            logger.error("%s; keeping the batch in memory to retry", self.last_error)
+            message = f"Could not write to the spool: {exc}"
+            if message != self.last_error:
+                logger.error("%s; keeping the batch in memory to retry", message)
+            self.last_error = message
             return False
         return True
 

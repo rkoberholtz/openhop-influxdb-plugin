@@ -23,6 +23,7 @@ from .base import (
     MAX_RECONNECT_BACKOFF,
     PollingWorker,
     StreamContext,
+    submit_in_chunks,
     wait_for_writer,
     window_start,
 )
@@ -205,7 +206,7 @@ def import_crc_errors(ctx: StreamContext, since: float) -> tuple[int, float]:
             )
         )
         newest = max(newest, ts)
-    return ctx.writer.submit(points), newest
+    return submit_in_chunks(ctx, points), newest
 
 
 # -- RRD -------------------------------------------------------------------------------
@@ -269,7 +270,7 @@ def import_rrd(ctx: StreamContext, since: float) -> int:
                 "history", "RRD not available on this Repeater; skipped", state="running"
             )
             return total
-        total += ctx.writer.submit(rrd_points(data, since))
+        total += submit_in_chunks(ctx, rrd_points(data, since))
     return total
 
 

@@ -87,6 +87,18 @@ def wait_for_writer(ctx: StreamContext) -> None:
         ctx.stop.wait(0.2)
 
 
+def submit_in_chunks(ctx: StreamContext, points: list) -> int:
+    """Submit a large import without ever overflowing the writer queue."""
+    chunk = max(1, ctx.writer.max_queue // 4)
+    total = 0
+    for i in range(0, len(points), chunk):
+        if ctx.stop.is_set():
+            break
+        wait_for_writer(ctx)
+        total += ctx.writer.submit(points[i : i + chunk])
+    return total
+
+
 def window_start(hours: int | None, now: float) -> float | None:
     """Start of an import window: None hours means everything (0.0); 0 means no import."""
     if hours is None:

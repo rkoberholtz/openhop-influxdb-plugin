@@ -1,5 +1,7 @@
 from pathlib import Path
 
+import pytest
+
 from openhop_influxdb_plugin.spool import Spool
 
 
@@ -71,3 +73,36 @@ def test_large_backlog_is_not_rescanned(tmp_path, monkeypatch):
     spool.put(b"m v=500")
     assert spool.stats()[0] == 501
     assert len(_drain(spool)) == 501
+
+
+def test_failed_put_raises_and_leaves_no_temp_file(tmp_path, monkeypatch):
+    spool = Spool(tmp_path / "spool", 1024 * 1024)
+
+    def fail(*_args):
+        raise OSError("disk full")
+
+    monkeypatch.setattr("openhop_influxdb_plugin.fsutil.os.replace", fail)
+    with pytest.raises(OSError):
+        spool.put(b"m v=1 1")
+    assert list((tmp_path / "spool").iterdir()) == []
+    assert spool.stats() == (0, 0)
+
+
+def test_put_and_state_save_reach_the_disk(tmp_path, monkeypatch):
+    import openhop_influxdb_plugin.fsutil as fsutil
+    from openhop_influxdb_plugin.state import PersistentState
+
+    synced = []
+    real = fsutil.os.fsync
+    monkeypatch.setattr(fsutil.os, "fsync", lambda fd: synced.append(fd) or real(fd))
+    Spool(tmp_path / "spool", 1024 * 1024).put(b"m v=1 1")
+    assert len(synced) == 2  # the file, then its directory
+    PersistentState(tmp_path / "state.json").save()
+    assert len(synced) == 4
+
+
+def test_stale_temp_files_are_removed_at_start(tmp_path):
+    (tmp_path / "spool").mkdir()
+    (tmp_path / "spool" / "00000000000000000001-000001.lp.gz.tmp").write_bytes(b"x")
+    spool = Spool(tmp_path / "spool", 1024 * 1024)
+    assert list((tmp_path / "spool").iterdir()) == [] and spool.stats() == (0, 0)

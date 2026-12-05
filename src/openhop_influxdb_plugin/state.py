@@ -2,11 +2,12 @@ from __future__ import annotations
 
 import json
 import logging
-import os
 import threading
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
+
+from .fsutil import atomic_write
 
 logger = logging.getLogger(__name__)
 
@@ -68,6 +69,4 @@ class PersistentState:
         with self._lock:
             self._promote()
             payload = json.dumps(self._committed, indent=2)
-        tmp = self.path.with_suffix(".tmp")
-        tmp.write_text(payload, encoding="utf-8")
-        os.replace(tmp, self.path)
+        atomic_write(self.path, payload.encode("utf-8"), self.path.with_suffix(".tmp"))

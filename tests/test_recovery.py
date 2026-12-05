@@ -11,11 +11,11 @@ from openhop_influxdb_plugin.spool import Spool
 from openhop_influxdb_plugin.state import PersistentState
 from openhop_influxdb_plugin.status import Status
 from openhop_influxdb_plugin.streams.base import StreamContext
-from openhop_influxdb_plugin.streams.history import HistoryStream, cursor_key
+from openhop_influxdb_plugin.streams.history import HistoryStream, cursor_key, import_crc_errors
 from openhop_influxdb_plugin.streams.packets import STATE_KEY, PacketStream
 from openhop_influxdb_plugin.writer import InfluxWriter
 
-from .conftest import PACKETS
+from .conftest import PACKETS, unwritable_spool
 
 
 def _process(make_config, repeater, influx, tmp_path):
@@ -123,8 +123,7 @@ def test_failed_spool_write_does_not_advance_cursor(make_config, repeater, influ
     spool_dir = tmp_path / "spool"
     influx.responses = [503] * 10
     assert PacketStream(first).backfill() == len(PACKETS)
-    spool_dir.chmod(0o500)  # spool writes now raise PermissionError
-    try:
+    with unwritable_spool(spool_dir):  # spool writes now raise OSError
         first.writer._cycle()  # Influx 503, then the spool write fails
         assert first.writer.durable() == 0 < first.writer.ticket()
         first.writer.close(timeout=0.5)  # shutdown retries the spool and fails again
@@ -133,8 +132,6 @@ def test_failed_spool_write_does_not_advance_cursor(make_config, repeater, influ
         assert "spool" in first.writer.last_error
         first.state.save()
         assert STATE_KEY not in _on_disk(tmp_path)
-    finally:
-        spool_dir.chmod(0o700)
     assert not list(spool_dir.iterdir())  # no stray .tmp files
 
     # Restart in a separate process: every undelivered packet is fetched again.
@@ -154,3 +151,25 @@ def test_failed_spool_write_does_not_advance_cursor(make_config, repeater, influ
     packets = [line for line in influx.lines if line.startswith("openhop_packet,")]
     assert len(packets) == len(PACKETS)
     assert _on_disk(tmp_path)[STATE_KEY] == max(p["timestamp"] for p in PACKETS)
+
+
+def test_large_crc_import_is_not_dropped(make_config, repeater, influx, tmp_path, monkeypatch):
+    """One CRC request can return more rows than the writer queue holds."""
+    from . import conftest
+
+    rows = [{"timestamp": conftest.NOW - 3600 + i * 0.01, "count": 1} for i in range(25_000)]
+    monkeypatch.setattr(conftest, "CRC", rows)
+    cfg = make_config(
+        repeater_url=repeater.url, influx_url=influx.url, batch_size=500, flush_interval_seconds=0.5
+    )
+    writer = InfluxWriter(cfg, Spool(tmp_path / "spool", 10 * 1024 * 1024))
+    assert writer.max_queue < len(rows)
+    state = PersistentState(tmp_path / "state-influxdb.json")
+    state.durable = writer.durable
+    ctx = StreamContext(cfg, RepeaterAPI(cfg), writer, Status(), state, tmp_path, threading.Event())
+    writer.start()
+    count, _ = import_crc_errors(ctx, 0.0)
+    writer.close(timeout=10)
+    assert count == len(rows)
+    assert writer.lines_dropped_queue == 0
+    assert len([line for line in influx.lines if line.startswith("openhop_crc_error")]) == len(rows)

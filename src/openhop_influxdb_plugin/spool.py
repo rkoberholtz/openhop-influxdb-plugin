@@ -70,8 +70,15 @@ class Spool:
             name = f"{time.time_ns():020d}-{self._seq:06d}.lp.gz"
             data = gzip.compress(body)
             tmp = self.directory / (name + ".tmp")
-            tmp.write_bytes(data)
-            os.replace(tmp, self.directory / name)
+            try:
+                tmp.write_bytes(data)
+                os.replace(tmp, self.directory / name)
+            except OSError:
+                try:
+                    tmp.unlink(missing_ok=True)
+                except OSError:
+                    pass
+                raise
             self._sizes[name] = len(data)
             self._total += len(data)
             bisect.insort(self._names, name)

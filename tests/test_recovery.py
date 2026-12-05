@@ -1,6 +1,9 @@
 """Crash/restart recovery: resume cursors only reach disk once their data is safe."""
 
 import json
+import os
+import subprocess
+import sys
 import threading
 
 from openhop_influxdb_plugin.repeater_api import RepeaterAPI
@@ -84,3 +87,70 @@ def test_live_cursor_commits_up_to_what_was_delivered(make_config, repeater, inf
     stream._emit([newer])  # still queued
     ctx.state.save()
     assert _on_disk(tmp_path)[STATE_KEY] == older["timestamp"]
+
+
+# A second plugin process: same wiring as _process(), sharing only the files on disk.
+_RESTART = """
+import json, sys, threading
+from pathlib import Path
+from openhop_influxdb_plugin.config import parse_config
+from openhop_influxdb_plugin.repeater_api import RepeaterAPI
+from openhop_influxdb_plugin.spool import Spool
+from openhop_influxdb_plugin.state import PersistentState
+from openhop_influxdb_plugin.status import Status
+from openhop_influxdb_plugin.streams.base import StreamContext
+from openhop_influxdb_plugin.streams.packets import PacketStream
+from openhop_influxdb_plugin.writer import InfluxWriter
+
+repeater_url, influx_url, home = sys.argv[1], sys.argv[2], Path(sys.argv[3])
+cfg = parse_config({"repeater_url": repeater_url, "influx_url": influx_url,
+                    "influx_org": "org", "influx_token": "itok",
+                    "repeater_api_token": "secret-token"})
+writer = InfluxWriter(cfg, Spool(home / "spool", 10 * 1024 * 1024))
+state = PersistentState(home / "state-influxdb.json")
+state.durable = writer.durable
+ctx = StreamContext(cfg, RepeaterAPI(cfg), writer, Status(), state, home, threading.Event())
+fetched = PacketStream(ctx).backfill()
+writer.close()
+state.save()
+print(json.dumps({"fetched": fetched, "durable": writer.durable(), "ticket": writer.ticket()}))
+"""
+
+
+def test_failed_spool_write_does_not_advance_cursor(make_config, repeater, influx, tmp_path):
+    """InfluxDB down and the spool unwritable: nothing is safe, so nothing is skipped."""
+    first = _process(make_config, repeater, influx, tmp_path)
+    spool_dir = tmp_path / "spool"
+    influx.responses = [503] * 10
+    assert PacketStream(first).backfill() == len(PACKETS)
+    spool_dir.chmod(0o500)  # spool writes now raise PermissionError
+    try:
+        first.writer._cycle()  # Influx 503, then the spool write fails
+        assert first.writer.durable() == 0 < first.writer.ticket()
+        first.writer.close(timeout=0.5)  # shutdown retries the spool and fails again
+        assert first.writer.durable() == 0
+        assert first.writer.spool.stats()[0] == 0
+        assert "spool" in first.writer.last_error
+        first.state.save()
+        assert STATE_KEY not in _on_disk(tmp_path)
+    finally:
+        spool_dir.chmod(0o700)
+    assert not list(spool_dir.iterdir())  # no stray .tmp files
+
+    # Restart in a separate process: every undelivered packet is fetched again.
+    influx.responses = []
+    env = {**os.environ, "PYTHONPATH": os.pathsep.join(sys.path)}
+    out = subprocess.run(
+        [sys.executable, "-c", _RESTART, repeater.url, influx.url, str(tmp_path)],
+        capture_output=True,
+        text=True,
+        timeout=60,
+        env=env,
+        check=True,
+    )
+    result = json.loads(out.stdout.strip().splitlines()[-1])
+    assert result["fetched"] == len(PACKETS)
+    assert result["durable"] == result["ticket"]
+    packets = [line for line in influx.lines if line.startswith("openhop_packet,")]
+    assert len(packets) == len(PACKETS)
+    assert _on_disk(tmp_path)[STATE_KEY] == max(p["timestamp"] for p in PACKETS)

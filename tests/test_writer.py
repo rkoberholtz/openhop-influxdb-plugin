@@ -205,3 +205,24 @@ def test_close_spools_batch_stuck_in_flight(make_config, influx, tmp_path):
     w2._cycle()
     assert w2.spool.stats()[0] == 0
     assert "m v=1.0 1" in influx.lines
+
+
+def test_failed_spool_write_keeps_batch_for_retry(make_config, influx, tmp_path):
+    w = _writer(make_config, influx, tmp_path)
+    influx.responses = [503]
+    w.submit([Point("m", {"v": 1}, {}, 1)])
+    (tmp_path / "spool").chmod(0o500)
+    try:
+        w._cycle()  # not delivered and not spooled
+        assert w.durable() == 0 and w.ticket() == 1
+        w.submit([Point("m", {"v": 2}, {}, 2)])
+        w._cycle()  # still in backoff, spool still failing: nothing new is taken
+        assert w.durable() == 0 and w.queued() == 1
+    finally:
+        (tmp_path / "spool").chmod(0o700)
+
+    w._cycle()  # spool works again: the held batch goes first, then the queue
+    assert w.spool.stats()[0] == 2 and w.durable() == w.ticket() == 2
+    w._backoff_until = 0
+    w._cycle()
+    assert influx.lines == ["m v=1.0 1", "m v=2.0 2"]

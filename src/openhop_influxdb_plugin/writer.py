@@ -34,6 +34,10 @@ class InfluxWriter:
     Every submitted line gets a sequence number. ``durable()`` is the highest one up
     to which every line has been delivered, rejected, or written to the spool, so
     resume cursors can be persisted only once the data behind them is safe.
+
+    A batch that could neither be delivered nor spooled (the spool write failed) stays
+    in flight and is retried before anything new is taken, so ``durable()`` cannot
+    pass it.
     """
 
     def __init__(
@@ -58,6 +62,7 @@ class InfluxWriter:
         self._taken = 0  # sequence number of the newest line taken off the queue
         self._batch_ids = 0
         self._inflight: dict[int, tuple[int, bytes]] = {}  # batch -> (first seq, body)
+        self._held: deque[int] = deque()  # in-flight batches whose spool write failed
         self._cond = threading.Condition()
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
@@ -129,25 +134,25 @@ class InfluxWriter:
             # survives the process exiting; if the write lands after all, replaying
             # the copy rewrites the same points, which is harmless.
             with self._cond:
-                inflight = list(self._inflight.items())
-            for batch_id, (_, body) in inflight:
-                self._spool_put(body)
-                self._finish_batch(batch_id)
+                inflight = [(i, body) for i, (_, body) in self._inflight.items()]
+                self._held.clear()  # covered by the copies below
+            for batch_id, body in inflight:
+                if self._spool_put(body):
+                    self._finish_batch(batch_id)
         while True:
-            batch_id, batch = self._take_batch()
-            if not batch:
+            batch_id, body = self._next_batch()
+            if not body:
                 break
-            body = "\n".join(batch).encode()
             left = deadline - time.monotonic()
-            try:
-                # Only one thread may use the HTTP session, so spool if it is still busy.
-                if not stuck and left > 0.2 and time.monotonic() >= self._backoff_until:
-                    if self._deliver(body, len(batch), timeout=left) is Outcome.RETRY:
-                        self._spool_put(body)
-                else:
-                    self._spool_put(body)
-            finally:
+            # Only one thread may use the HTTP session, so spool if it is still busy.
+            if not stuck and left > 0.2 and time.monotonic() >= self._backoff_until:
+                if self._deliver(body, _line_count(body), timeout=left) is not Outcome.RETRY:
+                    self._finish_batch(batch_id)
+                    continue
+            if self._spool_put(body):
                 self._finish_batch(batch_id)
+            # Otherwise it stays in flight, so durable() never passes it and the
+            # resume cursors saved after close() leave it to be fetched again.
         if not stuck:
             self._session.close()
 
@@ -165,14 +170,35 @@ class InfluxWriter:
             self._taken += n
             return self._batch_ids, batch
 
+    def _next_batch(self) -> tuple[int, bytes]:
+        """A held batch (spool write failed earlier) if any, else the next queued one."""
+        with self._cond:
+            if self._held:
+                batch_id = self._held.popleft()
+                return batch_id, self._inflight[batch_id][1]
+        batch_id, batch = self._take_batch()
+        return batch_id, "\n".join(batch).encode()
+
+    def _hold(self, batch_id: int) -> None:
+        """Keep a batch in flight for retry; it is retried before anything newer."""
+        with self._cond:
+            self._held.appendleft(batch_id)
+
     def _finish_batch(self, batch_id: int) -> None:
         with self._cond:
             self._inflight.pop(batch_id, None)
 
-    def _spool_put(self, body: bytes) -> None:
+    def _spool_put(self, body: bytes) -> bool:
+        """Spool a batch. False means the write failed and the batch is not safe."""
         if self.dry_run:
-            return  # dry runs never touch the real spool
-        self.spool.put(body)
+            return True  # dry runs never touch the real spool
+        try:
+            self.spool.put(body)  # a disabled spool drops by design: that is resolved
+        except OSError as exc:
+            self.last_error = f"Could not write to the spool: {exc}"
+            logger.error("%s; keeping the batch in memory to retry", self.last_error)
+            return False
+        return True
 
     def _run(self) -> None:
         last_flush = time.monotonic()
@@ -195,20 +221,21 @@ class InfluxWriter:
             self._drain_spool()
             in_backoff = time.monotonic() < self._backoff_until
         while not self._stop.is_set():  # once stopping, close() takes over the queue
-            batch_id, batch = self._take_batch()
-            if not batch:
+            batch_id, body = self._next_batch()
+            if not body:
                 return
-            body = "\n".join(batch).encode()
-            try:
-                if in_backoff or self._spool_pending():
-                    # Keep ordering roughly FIFO and memory bounded while Influx is down.
-                    self._spool_put(body)
+            # While Influx is down, spool to keep ordering roughly FIFO and memory bounded.
+            if not in_backoff and not self._spool_pending():
+                if self._deliver(body, _line_count(body)) is not Outcome.RETRY:
+                    self._finish_batch(batch_id)
                     continue
-                if self._deliver(body, len(batch)) is Outcome.RETRY:
-                    self._spool_put(body)
-                    in_backoff = True
-            finally:
-                self._finish_batch(batch_id)
+                in_backoff = True
+            if not self._spool_put(body):
+                # Neither delivered nor spooled: keep it unresolved and stop taking
+                # more until a later cycle gets it to Influx or the spool.
+                self._hold(batch_id)
+                return
+            self._finish_batch(batch_id)
 
     def _spool_pending(self) -> bool:
         return not self.dry_run and self.spool.enabled and self.spool.stats()[0] > 0
@@ -221,7 +248,7 @@ class InfluxWriter:
             if item is None:
                 return
             path, body = item
-            outcome = self._deliver(body, body.count(b"\n") + 1)
+            outcome = self._deliver(body, _line_count(body))
             if outcome is Outcome.RETRY:
                 return
             self.spool.remove(path)
@@ -395,3 +422,7 @@ class InfluxWriter:
             "last_error": self.last_error,
             "last_success": self.last_success,
         }
+
+
+def _line_count(body: bytes) -> int:
+    return body.count(b"\n") + 1

@@ -2,7 +2,7 @@
   "schema": 1,
   "id": "rickelobe.influxdb",
   "name": "InfluxDB Exporter",
-  "version": "0.2.1",
+  "version": "0.2.2",
   "description": "Pushes Repeater metrics, per-packet events, logs and node/GPS snapshots to a remote InfluxDB (v1, v2 or v3) for Grafana dashboards.",
   "runtime": {
     "type": "python",

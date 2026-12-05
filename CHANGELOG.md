@@ -1,7 +1,8 @@
 # Changelog
 
 Every release has a section here. The release workflow refuses to publish a tag
-without one and uses the section as the GitHub release notes.
+without one and uses the section as the GitHub release notes. Editing an entry
+on `main` updates the notes of the matching GitHub release as well.
 
 Add entries under `## [Unreleased]` as you work. When you bump the version,
 rename that heading to `## [X.Y.Z] - YYYY-MM-DD` and start a new empty

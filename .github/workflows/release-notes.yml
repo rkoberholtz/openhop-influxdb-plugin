@@ -1,0 +1,52 @@
+# GitHub only. Keeps every GitHub Release's notes in step with CHANGELOG.md, so a
+# fix to an old entry (or a release published before the changelog existed) shows
+# up on the release page. Only the notes are edited; assets are never touched.
+name: Release notes
+
+on:
+  push:
+    branches: [main]
+    paths: [CHANGELOG.md, .github/workflows/release-notes.yml, scripts/changelog.py]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-notes
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0  # tags, for each release's source revision
+      - name: Rewrite release notes from the changelog
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          for tag in $(gh release list --limit 200 --json tagName --jq '.[].tagName'); do
+            if ! python3 scripts/changelog.py check "$tag" 2>/dev/null; then
+              echo "::warning::CHANGELOG.md has no entry for $tag; notes left as they are"
+              continue
+            fi
+            dir="$(mktemp -d)"
+            gh release download "$tag" --pattern '*.whl' --dir "$dir"
+            wheel="$(ls "$dir"/*.whl)"
+            sha="$(sha256sum "$wheel" | cut -d' ' -f1)"
+            source="$(git rev-list -n 1 "$tag")"
+            {
+              python3 scripts/changelog.py notes "$tag"
+              echo
+              echo "---"
+              echo
+              echo "Wheel: \`$(basename "$wheel")\`"
+              echo "sha256: \`$sha\`"
+              echo "source_revision: \`$source\`"
+            } > "$dir/notes.md"
+            gh release edit "$tag" --notes-file "$dir/notes.md"
+            echo "Updated notes for $tag ($sha)"
+          done

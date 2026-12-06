@@ -54,7 +54,9 @@ def test_server_error_spools_then_replays(make_config, influx, tmp_path):
     assert w.spool.stats()[0] == 1
     assert w.last_error and "503" in w.last_error
 
-    # New data while in backoff goes behind the spooled batch.
+    # New data while in backoff goes behind the spooled batch. Pin the backoff so a
+    # slow runner cannot let it expire between the two cycles.
+    w._backoff_until = time.monotonic() + 60
     w.submit([Point("m", {"v": 2}, {}, 2)])
     w._cycle()
     assert w.spool.stats()[0] == 2
@@ -180,7 +182,7 @@ def test_durable_waits_for_delivery_or_spool(make_config, influx, tmp_path):
     w = _writer(make_config, influx, tmp_path)
     w.submit([Point("m", {"v": i}, {}, i) for i in range(3)])
     assert (w.ticket(), w.durable()) == (3, 0)
-    w._take_batch()  # in flight: taken off the queue but not yet safe
+    w._claim("worker")  # in flight: taken off the queue but not yet safe
     assert w.durable() == 0
 
     w = _writer(make_config, influx, tmp_path)

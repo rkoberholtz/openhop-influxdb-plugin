@@ -249,17 +249,25 @@ def main(argv: list[str] | None = None) -> int:
             return 2
         writer.start()
         counts = run_backfill(ctx, hours, logger)
-        writer.close(timeout=config.request_timeout_seconds + 30)
+        # No cursors to fall back on here: keep (spool) everything, however long.
+        writer.close(timeout=config.request_timeout_seconds + 30, keep_everything=True)
         failed = [name for name, count in counts.items() if count < 0]
         if writer.stats()["spool_files"]:
             logger.warning("Some data could not be written yet and is spooled for the service")
-        return 1 if failed or stop.is_set() else 0
+        lost = writer.ticket() - writer.durable()
+        if lost:
+            logger.error(
+                "%d imported lines could be neither written nor spooled; run --backfill again",
+                lost,
+            )
+        return 1 if failed or lost or stop.is_set() else 0
 
     if args.once:
         writer.start()
         code = run_once(ctx)
         writer.close(timeout=config.request_timeout_seconds + 5)
-        state.save()
+        if not state.save():
+            return 1  # the cursors did not reach the disk; the next run repeats work
         return code
 
     writer.start()
@@ -286,7 +294,7 @@ def main(argv: list[str] | None = None) -> int:
     for stream in streams:
         stream.join(timeout=max(0.05, (deadline - time.monotonic()) / 2))
     writer.close(timeout=max(0.5, deadline - time.monotonic()))
-    state.save()
+    saved = state.save()
     status.message = "stopped"
     try:
         write_runtime_json(data_dir, status.snapshot({"writer": writer.stats()}))
@@ -294,7 +302,7 @@ def main(argv: list[str] | None = None) -> int:
         pass
     api.close()
     logger.info("Stopped")
-    return 0
+    return 0 if saved else 1
 
 
 if __name__ == "__main__":

@@ -418,6 +418,13 @@ class BackfillRequestWorker(threading.Thread):
                 self.ctx.config.backfill_request_id,
                 after=self.ctx.writer.ticket(),
             )
-            self.ctx.state.save()
+            save_backoff = 5.0
+            while not self.ctx.state.save():
+                # The import ran; only the "done" mark is not on disk yet. Retry, and
+                # if the process stops first, the next start imports again: harmless.
+                status.error(self.stream_name, "imported, but could not save state; retrying")
+                if self.ctx.stop.wait(save_backoff):
+                    return
+                save_backoff = min(MAX_RECONNECT_BACKOFF, save_backoff * 2)
             status.ok(self.stream_name, sum(counts.values()), state="done")
             return

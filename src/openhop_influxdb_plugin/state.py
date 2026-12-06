@@ -30,6 +30,7 @@ class PersistentState:
         self.readonly = readonly
         self.durable: Callable[[], int] | None = None
         self._lock = threading.Lock()
+        self._save_lock = threading.Lock()
         self._data: dict[str, Any] = {}
         self._committed: dict[str, Any] = {}
         self._pending: dict[str, list[tuple[int, Any]]] = {}
@@ -63,10 +64,24 @@ class PersistentState:
             if not queue:
                 del self._pending[key]
 
-    def save(self) -> None:
+    def save(self) -> bool:
+        """Write committed cursors to disk. False (and logged) if that failed.
+
+        A failed save is safe either way. The file then holds the older cursors, or
+        (if only the final directory sync failed) the new ones, possibly not yet on
+        disk. Both only ever point at data that is delivered or spooled.
+        """
         if self.readonly:
-            return
-        with self._lock:
-            self._promote()
-            payload = json.dumps(self._committed, indent=2)
-        atomic_write(self.path, payload.encode("utf-8"), self.path.with_suffix(".tmp"))
+            return True
+        # One save at a time: saves share the temporary file, and a later save must
+        # not be overtaken by an earlier one's older payload.
+        with self._save_lock:
+            with self._lock:
+                self._promote()
+                payload = json.dumps(self._committed, indent=2)
+            try:
+                atomic_write(self.path, payload.encode("utf-8"), self.path.with_suffix(".tmp"))
+            except OSError as exc:
+                logger.error("Could not save %s (it may not be on disk): %s", self.path, exc)
+                return False
+        return True

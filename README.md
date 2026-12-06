@@ -259,15 +259,28 @@ on a multi-radio Repeater delete those measurements for the window first, as abo
   still in memory, the next start re-fetches it from the Repeater instead of
   skipping it; anything fetched twice overwrites itself. The same holds when a
   batch can neither be delivered nor spooled (spool disabled, disk full or
-  unwritable): it stays in memory and is retried, and the cursors stay behind it.
+  unwritable): it stays in memory and is retried, first after 1 s and then up to
+  every 60 s, before anything newer, and the cursors stay behind it.
   If the in-memory queue ever overflows, the cursors stop advancing until the next
   start, which fetches the dropped data again.
 - **Crash-safe files.** Spool files and `state-influxdb.json` are flushed to disk
-  (`fsync`) before they replace anything, so a power cut cannot leave a cursor
-  pointing past spooled data that never reached the disk.
+  (`fsync`), and then their directory, before a batch counts as spooled, so a power
+  cut cannot leave a cursor pointing past spooled data that never reached the disk.
+  An I/O failure (EIO, ENOSPC, EDQUOT) from either sync means "not spooled". A
+  filesystem that cannot sync directories at all (Windows, many network, FUSE and
+  container mounts) skips that step.
+- **Tested against faults.** `tests/test_writer_faults.py` fails every write step
+  (HTTP errors, refused connections, a write blocked through shutdown, and each step
+  of a spool write) in every phase, plus randomized runs that restart from disk,
+  and checks that no saved cursor ever points past data that is not safe.
 - **Spool cap.** Data discarded because the spool reached `spool_max_mb` is lost
   for good (its cursors had already moved on). The plugin logs an error when that
-  happens, and `spool_batches_dropped` in the runtime status counts it.
+  happens, and `spool_batches_dropped` in the runtime status counts it. A spool
+  file that cannot be read is skipped, so it never holds up the files behind it,
+  and read again every 30 s. After a permanent error or three failures it is set
+  aside as `*.unreadable` until the next start, which tries it again
+  (`spool_batches_set_aside` counts these; they are not lost). Spool files are
+  named by a counter, not the clock, so a clock jump never reorders them.
 - **Log resume.** The log stream resumes with `Last-Event-ID`. When the Repeater
   restarts and its log ids reset, it reconnects without one and takes the new buffer.
 - **Clean shutdown.** SIGTERM flushes (or spools) queued data within the plugin

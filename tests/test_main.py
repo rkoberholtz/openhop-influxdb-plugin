@@ -108,3 +108,46 @@ def test_unconfigured_influx_idles_instead_of_crashing(tmp_path):
     proc.send_signal(signal.SIGTERM)
     proc.communicate(timeout=5)
     assert proc.returncode == 0
+
+
+def test_once_fails_when_the_cursors_cannot_be_saved(tmp_path, repeater, influx, monkeypatch):
+    from openhop_influxdb_plugin.state import PersistentState
+
+    _write_config(
+        tmp_path,
+        repeater_url=repeater.url,
+        repeater_api_token="secret-token",
+        influx_url=influx.url,
+        influx_org="o",
+        initial_backfill_hours=1,
+    )
+    monkeypatch.setattr(PersistentState, "save", lambda self: False)
+    assert main(["--data-dir", str(tmp_path), "--once"]) == 1
+
+
+def test_service_exits_non_zero_when_the_final_save_fails(tmp_path, repeater, influx, monkeypatch):
+    import signal
+    import threading
+
+    from openhop_influxdb_plugin.state import PersistentState
+
+    _write_config(
+        tmp_path,
+        repeater_url=repeater.url,
+        repeater_api_token="secret-token",
+        influx_url=influx.url,
+        influx_org="o",
+        initial_backfill_hours=0,
+        stream_packets=False,
+        stream_logs=False,
+    )
+    monkeypatch.setattr(PersistentState, "save", lambda self: False)
+    handlers = signal.getsignal(signal.SIGTERM), signal.getsignal(signal.SIGINT)
+    timer = threading.Timer(1.0, os.kill, (os.getpid(), signal.SIGTERM))
+    timer.start()
+    try:
+        assert main(["--data-dir", str(tmp_path)]) == 1
+    finally:
+        timer.cancel()
+        signal.signal(signal.SIGTERM, handlers[0])
+        signal.signal(signal.SIGINT, handlers[1])

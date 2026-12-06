@@ -14,3 +14,6 @@ Local changes, kept minimal so upstream fixes can be re-applied:
 - Imports point at this package; `PluginConfig` is replaced by `compat.CollectorConfig`.
 - `RepeaterCollector._repeater_base_url()` returns `config.repeater_base_url`.
 - The `User-Agent` header is `openhop-influxdb`.
+- Requests to the Repeater do not follow redirects (`allow_redirects=False`, and a
+  3xx counts as a failure): `requests` keeps a custom `X-API-Key` header on a
+  redirect to another host. Upstream has the same issue; to be reported there.

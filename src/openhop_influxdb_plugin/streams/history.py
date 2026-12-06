@@ -23,6 +23,7 @@ from .base import (
     MAX_RECONNECT_BACKOFF,
     PollingWorker,
     StreamContext,
+    fetch_page,
     submit_in_chunks,
     wait_for_writer,
     window_start,
@@ -99,15 +100,23 @@ def advert_received_point(row: dict[str, Any], *, include_locations: bool) -> Po
 
 
 def _contact_types(ctx: StreamContext) -> list[str]:
-    """Advert history is queried per contact type; take the types the Repeater knows."""
-    stats = ctx.api.get_raw("/api/stats")
-    neighbors = stats.get("neighbors") if isinstance(stats, dict) else None
-    types = {
-        str(info["contact_type"])
-        for info in (neighbors or {}).values()
-        if isinstance(info, dict) and info.get("contact_type")
-    }
-    return sorted(types)
+    """Advert history is queried per contact type; take the types the Repeater knows.
+
+    The list comes from the Repeater's neighbor table, which is empty when that
+    database read fails, so an empty list is checked like an empty page.
+    """
+
+    def fetch() -> list[str]:
+        stats = ctx.api.get_raw("/api/stats")
+        neighbors = stats.get("neighbors") if isinstance(stats, dict) else None
+        types = {
+            str(info["contact_type"])
+            for info in (neighbors or {}).values()
+            if isinstance(info, dict) and info.get("contact_type")
+        }
+        return sorted(types)
+
+    return fetch_page(ctx, fetch)
 
 
 def import_adverts(ctx: StreamContext, since: float) -> tuple[int, float]:
@@ -116,18 +125,23 @@ def import_adverts(ctx: StreamContext, since: float) -> tuple[int, float]:
     total, newest = 0, 0.0
     for contact_type in _contact_types(ctx):
         offset = 0
+        previous = None  # fetches the previous page again, if it was full
         while not ctx.stop.is_set():
             wait_for_writer(ctx)
-            rows = ctx.api.get(
-                "/api/adverts_by_contact_type",
-                {
-                    "contact_type": contact_type,
-                    "hours": hours,
-                    "limit": ADVERT_PAGE,
-                    "offset": offset,
-                },
-            )
-            rows = [r for r in rows if isinstance(r, dict)] if isinstance(rows, list) else []
+
+            def fetch(contact_type=contact_type, offset=offset) -> list:
+                rows = ctx.api.get(
+                    "/api/adverts_by_contact_type",
+                    {
+                        "contact_type": contact_type,
+                        "hours": hours,
+                        "limit": ADVERT_PAGE,
+                        "offset": offset,
+                    },
+                )
+                return rows if isinstance(rows, list) else []
+
+            rows = [r for r in fetch_page(ctx, fetch, previous) if isinstance(r, dict)]
             points = []
             for row in rows:
                 ts = _ts(row)
@@ -137,11 +151,12 @@ def import_adverts(ctx: StreamContext, since: float) -> tuple[int, float]:
                 if point:
                     points.append(point)
                     newest = max(newest, ts)
-            total += ctx.writer.submit(points)
+            total += submit_in_chunks(ctx, points)
             oldest = min((_ts(r) or 0.0 for r in rows), default=0.0)
             if len(rows) < ADVERT_PAGE or oldest < since:
                 break
             offset += ADVERT_PAGE
+            previous = fetch
     return total, newest
 
 
@@ -158,13 +173,18 @@ def _radio_tag(row: dict[str, Any]) -> dict[str, str]:
 def import_noise_floor(ctx: StreamContext, since: float) -> tuple[int, float]:
     hours = _hours_since(since, time.time())
     total, newest, offset = 0, 0.0, 0
+    previous = None  # fetches the previous page again, if it was full
     while not ctx.stop.is_set():
         wait_for_writer(ctx)
-        data = ctx.api.get(
-            "/api/noise_floor_history", {"hours": hours, "limit": NOISE_PAGE, "offset": offset}
-        )
-        rows = data.get("history") if isinstance(data, dict) else None
-        rows = [r for r in rows if isinstance(r, dict)] if isinstance(rows, list) else []
+
+        def fetch(offset=offset) -> list:
+            data = ctx.api.get(
+                "/api/noise_floor_history", {"hours": hours, "limit": NOISE_PAGE, "offset": offset}
+            )
+            rows = data.get("history") if isinstance(data, dict) else None
+            return rows if isinstance(rows, list) else []
+
+        rows = [r for r in fetch_page(ctx, fetch, previous) if isinstance(r, dict)]
         points = []
         for row in rows:
             ts, value = _ts(row), _num(row.get("noise_floor_dbm"))
@@ -179,20 +199,24 @@ def import_noise_floor(ctx: StreamContext, since: float) -> tuple[int, float]:
                 )
             )
             newest = max(newest, ts)
-        total += ctx.writer.submit(points)
+        total += submit_in_chunks(ctx, points)
         if len(rows) < NOISE_PAGE:
             break
         offset += NOISE_PAGE
+        previous = fetch
     return total, newest
 
 
 def import_crc_errors(ctx: StreamContext, since: float) -> tuple[int, float]:
-    data = ctx.api.get(
-        "/api/crc_error_history", {"hours": _hours_since(since, time.time()), "limit": CRC_LIMIT}
-    )
-    rows = data.get("history") if isinstance(data, dict) else None
+    hours = _hours_since(since, time.time())
+
+    def fetch() -> list:
+        data = ctx.api.get("/api/crc_error_history", {"hours": hours, "limit": CRC_LIMIT})
+        rows = data.get("history") if isinstance(data, dict) else None
+        return rows if isinstance(rows, list) else []
+
     points, newest = [], 0.0
-    for row in rows if isinstance(rows, list) else []:
+    for row in fetch_page(ctx, fetch):
         ts = _ts(row) if isinstance(row, dict) else None
         if ts is None or ts < since:
             continue
@@ -289,10 +313,15 @@ def cursor_key(name: str) -> str:
     return f"history_{name}_last_timestamp"
 
 
-def run_backfill(ctx: StreamContext, hours: int | None, log) -> dict[str, int]:
+def run_backfill(
+    ctx: StreamContext, hours: int | None, log, only: set[str] | None = None
+) -> dict[str, int]:
     """Manual re-import of everything stored in the last ``hours`` (None = all).
 
-    Resume cursors are left untouched; the running streams keep their own.
+    Returns rows imported per source, or -1 for a source that failed (and is worth
+    retrying). A source this Repeater does not have (HTTP 404) counts 0, not a
+    failure. ``only`` limits the run to those sources. Resume cursors are left
+    untouched; the running streams keep their own.
     """
     since = window_start(hours, time.time())
     counts: dict[str, int] = {}
@@ -307,10 +336,19 @@ def run_backfill(ctx: StreamContext, hours: int | None, log) -> dict[str, int]:
     for name, step in steps:
         if ctx.stop.is_set():
             break
+        if only is not None and name not in only:
+            continue
         try:
             counts[name] = step()
-        except (RepeaterAPIError, RuntimeError) as exc:
-            log.warning("History import of %s failed: %s", name, exc)
+        except RepeaterAPIError as exc:
+            if exc.status == 404:
+                log.info("History import of %s skipped: not available on this Repeater", name)
+                counts[name] = 0
+            else:
+                log.warning("History import of %s failed: %s", name, exc)
+                counts[name] = -1
+        except Exception:  # unexpected data from the Repeater: fail this source only
+            log.exception("History import of %s failed", name)
             counts[name] = -1
     log.info("History import finished: %s", ", ".join(f"{k}={v}" for k, v in counts.items()))
     return counts
@@ -328,6 +366,7 @@ class HistoryStream(PollingWorker):
 
     def poll(self) -> int:
         ctx, total = self.ctx, 0
+        self.failed_sources: list[str] = []
         initial = window_start(ctx.config.initial_backfill_hours, time.time())
         for name, importer in INCREMENTAL:
             if ctx.stop.is_set():
@@ -343,8 +382,14 @@ class HistoryStream(PollingWorker):
             try:
                 count, newest = importer(ctx, since)
             except RepeaterAPIError as exc:
-                # Older Repeaters may lack an endpoint; keep the other sources going.
-                self.log.debug("history %s skipped: %s", name, exc)
+                # Keep the other sources going. A missing endpoint (older Repeaters)
+                # is expected; anything else is a real failure, retried next poll.
+                if exc.status == 404:
+                    self.log.debug("history %s skipped: %s", name, exc)
+                else:
+                    self.log.warning("history %s failed, will retry: %s", name, exc)
+                    self.failed_sources.append(name)
+                    ctx.status.error(self.stream_name, f"{name}: {exc}", state="running")
                 continue
             if ctx.stop.is_set():
                 break
@@ -362,6 +407,7 @@ class HistoryStream(PollingWorker):
                 if exc.status != 404:
                     # Transient (or server-side) failure: try again next poll.
                     self.log.warning("RRD history import failed, will retry: %s", exc)
+                    self.failed_sources.append("rrd")
                     ctx.state.save()
                     return total
                 self.log.info("RRD history not available on this Repeater: %s", exc)
@@ -399,32 +445,51 @@ class BackfillRequestWorker(threading.Thread):
     def interrupt(self) -> None:
         pass
 
+    MAX_ATTEMPTS = 5
+    RETRY_BACKOFF = 5.0
+
     def run(self) -> None:
-        backoff = 5.0
+        backoff = self.RETRY_BACKOFF
         status = self.ctx.status
-        while not self.ctx.stop.is_set():
+        totals: dict[str, int] = {}
+        failed: set[str] | None = None  # None: every source
+        for attempt in range(1, self.MAX_ATTEMPTS + 1):
             status.ok(self.stream_name, state="importing")
-            counts = run_backfill(self.ctx, self.ctx.config.backfill_hours, self.log)
+            counts = run_backfill(self.ctx, self.ctx.config.backfill_hours, self.log, failed)
             if self.ctx.stop.is_set():
                 return
-            if counts and min(counts.values()) < 0:
-                status.error(self.stream_name, "some history sources failed; retrying")
-                if self.ctx.stop.wait(backoff):
-                    return
-                backoff = min(MAX_RECONNECT_BACKOFF * 5, backoff * 2)
-                continue
-            self.ctx.state.set(
-                self.STATE_KEY,
-                self.ctx.config.backfill_request_id,
-                after=self.ctx.writer.ticket(),
+            totals.update({k: v for k, v in counts.items() if v >= 0})
+            failed = {name for name, count in counts.items() if count < 0}
+            if not failed:
+                break
+            if attempt == self.MAX_ATTEMPTS:
+                break
+            # Retry only what failed: a source that worked is not imported again.
+            status.error(self.stream_name, f"failed: {', '.join(sorted(failed))}; retrying those")
+            if self.ctx.stop.wait(backoff):
+                return
+            backoff = min(MAX_RECONNECT_BACKOFF * 5, backoff * 2)
+        # Done, even if a source kept failing: retrying a whole import forever loads
+        # the Repeater and InfluxDB. A new backfill_request_id runs it again.
+        self.ctx.state.set(
+            self.STATE_KEY,
+            self.ctx.config.backfill_request_id,
+            after=self.ctx.writer.ticket(),
+        )
+        save_backoff = 5.0
+        while not self.ctx.state.save():
+            # The import ran; only the "done" mark is not on disk yet. Retry, and
+            # if the process stops first, the next start imports again: harmless.
+            status.error(self.stream_name, "imported, but could not save state; retrying")
+            if self.ctx.stop.wait(save_backoff):
+                return
+            save_backoff = min(MAX_RECONNECT_BACKOFF, save_backoff * 2)
+        if failed:
+            message = (
+                f"gave up on {', '.join(sorted(failed))} after {self.MAX_ATTEMPTS} attempts; "
+                "set a new backfill_request_id to try again"
             )
-            save_backoff = 5.0
-            while not self.ctx.state.save():
-                # The import ran; only the "done" mark is not on disk yet. Retry, and
-                # if the process stops first, the next start imports again: harmless.
-                status.error(self.stream_name, "imported, but could not save state; retrying")
-                if self.ctx.stop.wait(save_backoff):
-                    return
-                save_backoff = min(MAX_RECONNECT_BACKOFF, save_backoff * 2)
-            status.ok(self.stream_name, sum(counts.values()), state="done")
-            return
+            self.log.error("History import %s", message)
+            status.error(self.stream_name, message, state="done")
+        else:
+            status.ok(self.stream_name, sum(totals.values()), state="done")

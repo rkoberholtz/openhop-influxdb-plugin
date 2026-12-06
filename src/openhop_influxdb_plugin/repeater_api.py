@@ -41,13 +41,25 @@ class RepeaterAPI:
         base_path = parts.path.rstrip("/")
         return urlunsplit((scheme, parts.netloc, f"{base_path}/{path.lstrip('/')}", "", ""))
 
-    def get_raw(self, path: str, params: dict[str, Any] | None = None) -> Any:
+    def get_raw(
+        self, path: str, params: dict[str, Any] | None = None, timeout: float | None = None
+    ) -> Any:
         try:
             response = self.session.get(
-                self.url(path), params=params, timeout=self.timeout, verify=self.verify
+                self.url(path),
+                params=params,
+                timeout=timeout or self.timeout,
+                verify=self.verify,
+                allow_redirects=False,  # a redirect would carry X-API-Key to its target
             )
         except requests.RequestException as exc:
             raise RepeaterAPIError(f"GET {path} failed: {exc}") from exc
+        if 300 <= response.status_code < 400:
+            raise RepeaterAPIError(
+                f"GET {path} was redirected (HTTP {response.status_code}); set repeater_url "
+                "to the address the Repeater answers on",
+                response.status_code,
+            )
         if response.status_code == 401:
             raise RepeaterAPIError(
                 f"GET {path} returned HTTP 401; set repeater_api_token to a valid API token",
@@ -85,10 +97,11 @@ class RepeaterAPI:
                 stream=True,
                 timeout=(self.timeout, read_timeout),
                 verify=self.verify,
+                allow_redirects=False,  # a redirect would carry X-API-Key to its target
             )
         except requests.RequestException as exc:
             raise RepeaterAPIError(f"GET {path} failed: {exc}") from exc
-        if response.status_code >= 400:
+        if response.status_code >= 300:
             response.close()
             raise RepeaterAPIError(f"GET {path} returned HTTP {response.status_code}")
         return response

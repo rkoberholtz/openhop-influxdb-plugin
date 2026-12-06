@@ -156,9 +156,13 @@ class RepeaterCollector(BaseCollector):
                 headers=headers,
                 timeout=self.config.collection_timeout_seconds,
                 verify=self.config.repeater_verify_tls,
+                allow_redirects=False,  # local change: X-API-Key must not follow a redirect
             )
         except requests.RequestException as exc:
             raise RuntimeError(f"Repeater API connection failed: {exc}") from exc
+
+        if 300 <= response.status_code < 400:
+            raise RuntimeError(f"Repeater API redirected (HTTP {response.status_code}); not followed")
 
         if response.status_code == 401:
             raise RuntimeError(
@@ -189,11 +193,12 @@ class RepeaterCollector(BaseCollector):
                 headers=headers,
                 timeout=self.config.collection_timeout_seconds,
                 verify=self.config.repeater_verify_tls,
+                allow_redirects=False,  # local change: X-API-Key must not follow a redirect
             )
         except requests.RequestException:
             return None, 0, False
 
-        if response.status_code >= 400:
+        if response.status_code >= 300:
             return None, len(response.content), False
 
         try:

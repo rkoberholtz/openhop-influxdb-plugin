@@ -1017,3 +1017,16 @@ def test_backlog_does_not_spin_during_an_http_backoff(
     assert time.monotonic() - started < 1.5
     assert backlog | fresh <= values(influx.lines)
     assert w.spool.stats()[0] == 0 and w.durable() == w.ticket()
+
+
+def test_spool_error_is_logged_once_while_it_alternates_with_influx_errors(
+    make_config, influx, tmp_path, caplog
+):
+    w = InfluxWriter(make_config(influx_url=influx.url), Spool(tmp_path / "s", 0, "test reason"))
+    influx.responses = [503] * 20
+    w.submit([point(1)])
+    for _ in range(5):  # retries: InfluxDB error, then spool error, each time
+        w._backoff_until = 0
+        w._cycle()
+    spool_errors = [r for r in caplog.records if "Could not write to the spool" in r.getMessage()]
+    assert len(spool_errors) == 1 and "test reason" in spool_errors[0].getMessage()

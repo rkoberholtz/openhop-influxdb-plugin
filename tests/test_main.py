@@ -151,3 +151,32 @@ def test_service_exits_non_zero_when_the_final_save_fails(tmp_path, repeater, in
         timer.cancel()
         signal.signal(signal.SIGTERM, handlers[0])
         signal.signal(signal.SIGINT, handlers[1])
+
+
+def test_unreadable_state_is_reported_in_the_runtime_status(tmp_path, repeater, influx):
+    _write_config(
+        tmp_path,
+        repeater_url=repeater.url,
+        repeater_api_token="secret-token",
+        influx_url=influx.url,
+        influx_org="o",
+        initial_backfill_hours=0,
+        stream_packets=False,
+        stream_logs=False,
+    )
+    (tmp_path / "state-influxdb.json").write_text("{broken")
+    import signal
+    import threading
+
+    handlers = signal.getsignal(signal.SIGTERM), signal.getsignal(signal.SIGINT)
+    timer = threading.Timer(1.0, os.kill, (os.getpid(), signal.SIGTERM))
+    timer.start()
+    try:
+        main(["--data-dir", str(tmp_path)])
+    finally:
+        timer.cancel()
+        signal.signal(signal.SIGTERM, handlers[0])
+        signal.signal(signal.SIGINT, handlers[1])
+    runtime = json.loads((tmp_path / "runtime.json").read_text())
+    assert "could not be read" in runtime["state_problem"]
+    assert list(tmp_path.glob("state-influxdb.json.unreadable-*"))

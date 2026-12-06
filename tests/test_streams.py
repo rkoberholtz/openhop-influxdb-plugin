@@ -40,6 +40,9 @@ class CaptureWriter(InfluxWriter):
         self.points.extend(points)
         return len(points)
 
+    def submit_when_room(self, points, stop):
+        return self.submit(points)  # captures instantly: there is always room
+
     def measurements(self):
         return {p.measurement for p in self.points}
 
@@ -203,8 +206,8 @@ def test_packet_stream_websocket(ctx, monkeypatch):
     fake = FakeWS(msgs, c.stop)
     seen = {}
 
-    def create_connection(url, header, timeout, sslopt):
-        seen.update(url=url, header=header)
+    def create_connection(url, header, timeout, sslopt, redirect_limit):
+        seen.update(url=url, header=header, redirect_limit=redirect_limit)
         return fake
 
     monkeypatch.setattr(packets_mod.websocket, "create_connection", create_connection)
@@ -212,6 +215,7 @@ def test_packet_stream_websocket(ctx, monkeypatch):
     stream.run_once()
     assert seen["url"].startswith("ws://127.0.0.1:") and seen["url"].endswith("/ws/packets")
     assert seen["header"] == ["X-API-Key: secret-token"]
+    assert seen["redirect_limit"] == 0  # the API key never follows a redirect
     assert fake.sent == ['{"type": "pong"}']
     assert len(c.writer.points) == 1
     assert c.state.get("packets_last_timestamp") == live["timestamp"]
@@ -409,12 +413,26 @@ def test_radio_points_prefer_effective_profiles():
         "radio_stack": {"radio_ids": ["SP0.0", "SP0.1"], "default_radio": "SP0.1"},
         "radios": [{"id": "SP0.0", "radio": {"frequency": 869525000}}, {"id": "SP0.1"}],
         "radio_profiles": [
-            {"radio_id": "SP0.0", "radio_type": "sx1262", "frequency_hz": 869525000,
-             "bandwidth_hz": 62500, "spreading_factor": 8, "coding_rate": 8,
-             "preamble_length": 17, "tx_power": 22},
-            {"radio_id": "SP0.1", "radio_type": "sx1262", "frequency_hz": 869618000,
-             "bandwidth_hz": 62500, "spreading_factor": 8, "coding_rate": 8,
-             "preamble_length": 17, "tx_power": None},
+            {
+                "radio_id": "SP0.0",
+                "radio_type": "sx1262",
+                "frequency_hz": 869525000,
+                "bandwidth_hz": 62500,
+                "spreading_factor": 8,
+                "coding_rate": 8,
+                "preamble_length": 17,
+                "tx_power": 22,
+            },
+            {
+                "radio_id": "SP0.1",
+                "radio_type": "sx1262",
+                "frequency_hz": 869618000,
+                "bandwidth_hz": 62500,
+                "spreading_factor": 8,
+                "coding_rate": 8,
+                "preamble_length": 17,
+                "tx_power": None,
+            },
         ],
     }
     points = {p.tags["radio_id"]: p for p in radio_points(stats, 5)}
@@ -424,3 +442,243 @@ def test_radio_points_prefer_effective_profiles():
     assert points["SP0.0"].fields["tx_power_dbm"] == 22.0
     assert "tx_power_dbm" not in points["SP0.1"].fields
     assert points["SP0.1"].tags["default"] == "true"
+
+
+# -- hardening: redirects, secrets in URLs, reconnect backoff ---------------------------
+
+
+def test_api_key_never_follows_a_redirect(make_config):
+    import threading as _t
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    from openhop_influxdb_plugin.repeater_api import RepeaterAPI, RepeaterAPIError
+
+    seen = []
+
+    class Elsewhere(BaseHTTPRequestHandler):
+        def log_message(self, *a):
+            pass
+
+        def do_GET(self):
+            seen.append(self.headers.get("X-API-Key"))
+            self.send_response(200)
+            self.send_header("Content-Length", "2")
+            self.end_headers()
+            self.wfile.write(b"{}")
+
+    other = ThreadingHTTPServer(("127.0.0.1", 0), Elsewhere)
+    _t.Thread(target=other.serve_forever, args=(0.05,), daemon=True).start()
+    target = f"http://127.0.0.1:{other.server_address[1]}/"
+
+    class Redirect(BaseHTTPRequestHandler):
+        def log_message(self, *a):
+            pass
+
+        def do_GET(self):
+            self.send_response(302)
+            self.send_header("Location", target)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+    origin = ThreadingHTTPServer(("127.0.0.1", 0), Redirect)
+    _t.Thread(target=origin.serve_forever, args=(0.05,), daemon=True).start()
+    try:
+        api = RepeaterAPI(make_config(repeater_url=f"http://127.0.0.1:{origin.server_address[1]}"))
+        with pytest.raises(RepeaterAPIError, match="redirected"):
+            api.get_raw("/api/stats")
+        with pytest.raises(RepeaterAPIError):
+            api.stream("/api/logs_stream")
+        assert seen == []  # the key never reached the other host
+    finally:
+        origin.shutdown()
+        other.shutdown()
+
+
+def test_credentials_in_urls_are_masked(make_config):
+    from openhop_influxdb_plugin.config import redact_url
+
+    cfg = make_config(influx_url="https://user:secret@influx.example:8086")
+    shown = json.dumps(cfg.redacted())
+    assert "secret" not in shown and "influx.example:8086" in shown
+    assert redact_url("ws://a:b@host/ws/packets") == "ws://***@host/ws/packets"
+    assert redact_url("http://host:8000") == "http://host:8000"
+
+
+@pytest.mark.parametrize("content", [b"\xff\xfe{}", None])
+def test_unreadable_config_is_reported_not_a_crash(tmp_path, content):
+    from openhop_influxdb_plugin.config import ConfigError, load_config
+
+    path = tmp_path / "config.json"
+    if content is None:
+        path.mkdir()  # cannot be read as a file
+    else:
+        path.write_bytes(content)
+    with pytest.raises(ConfigError, match="cannot be read"):
+        load_config(tmp_path)
+
+
+def test_reconnect_backoff_resets_after_a_healthy_session(make_config, tmp_path, monkeypatch):
+    from openhop_influxdb_plugin.streams import base as base_mod
+
+    waits = []
+    stop = threading.Event()
+
+    class Flaky(base_mod.StreamWorker):
+        stream_name = "flaky"
+        runs = 0
+
+        def run_once(self):
+            Flaky.runs += 1
+            if Flaky.runs == 5:
+                clock["now"] += 120  # this session ran for two minutes, then dropped
+            raise RuntimeError("disconnected")
+
+    clock = {"now": 0.0}
+    monkeypatch.setattr(base_mod.time, "monotonic", lambda: clock["now"])
+
+    def wait(timeout=None):
+        waits.append(timeout)
+        return len(waits) >= 6
+
+    stop.wait = wait
+    cfg = make_config()
+    ctx = StreamContext(cfg, None, None, Status(), None, tmp_path, stop)
+    Flaky(ctx).run()
+    assert waits == [1.0, 2.0, 4.0, 8.0, 1.0, 2.0]  # reset after the long session
+
+
+# -- review round 4 ---------------------------------------------------------------------
+
+
+def _redirecting_pair():
+    import threading as _t
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    seen = []
+
+    class Elsewhere(BaseHTTPRequestHandler):
+        def log_message(self, *a):
+            pass
+
+        def do_GET(self):
+            seen.append(self.headers.get("X-API-Key"))
+            body = b"{}"
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    other = ThreadingHTTPServer(("127.0.0.1", 0), Elsewhere)
+    _t.Thread(target=other.serve_forever, args=(0.05,), daemon=True).start()
+    target = f"http://localhost:{other.server_address[1]}"
+
+    class Redirect(BaseHTTPRequestHandler):
+        def log_message(self, *a):
+            pass
+
+        def do_GET(self):
+            self.send_response(302)
+            self.send_header("Location", target + self.path)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+    origin = ThreadingHTTPServer(("127.0.0.1", 0), Redirect)
+    _t.Thread(target=origin.serve_forever, args=(0.05,), daemon=True).start()
+    return origin, other, seen
+
+
+def test_metrics_collector_never_follows_a_redirect_with_the_key(make_config, tmp_path):
+    origin, other, seen = _redirecting_pair()
+    try:
+        cfg = make_config(repeater_url=f"http://127.0.0.1:{origin.server_address[1]}")
+        stream = MetricsStream(
+            StreamContext(cfg, None, None, Status(), None, tmp_path, threading.Event())
+        )
+        stream.collector.collect_safe()
+        assert seen == []  # the key never reached the other host
+    finally:
+        origin.shutdown()
+        other.shutdown()
+
+
+def test_startup_probe_falls_back_to_the_configured_timeout(make_config, monkeypatch):
+    from openhop_influxdb_plugin import main as main_mod
+    from openhop_influxdb_plugin.repeater_api import RepeaterAPIError
+
+    cfg = make_config(request_timeout_seconds=30)
+    api = RepeaterAPI(cfg)
+    seen = []
+
+    def get_raw(path, params=None, timeout=None):
+        seen.append(timeout)
+        if len(seen) < 3:
+            raise RepeaterAPIError("read timed out")  # a slow Repeater
+        return {"config": {"node_name": "x"}}
+
+    monkeypatch.setattr(api, "get_raw", get_raw)
+    stop = threading.Event()
+    stop.wait = lambda timeout=None: False
+    assert main_mod.wait_for_repeater_tag(api, cfg, stop) == "x"
+    assert seen[0] == main_mod.TAG_PROBE_TIMEOUT and seen[1:] == [30, 30]
+
+
+def test_websocket_redirect_is_refused_on_any_library_version(ctx, monkeypatch):
+    class RedirectedWS:
+        def getstatus(self):
+            return 302
+
+        def settimeout(self, t):
+            pass
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(packets_mod.websocket, "create_connection", lambda *a, **k: RedirectedWS())
+    with pytest.raises(RuntimeError, match="redirect"):
+        PacketStream(ctx()).run_once()
+
+
+def test_ipv6_credentials_are_masked_into_a_valid_url():
+    from openhop_influxdb_plugin.config import redact_url
+
+    assert redact_url("http://u:p@[::1]:8086") == "http://***@[::1]:8086"
+
+
+def test_metrics_collector_optional_endpoints_never_follow_a_redirect(make_config, tmp_path):
+    import threading as _t
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    origin, other, seen = _redirecting_pair()
+    target = f"http://localhost:{other.server_address[1]}"
+
+    class StatsOnly(BaseHTTPRequestHandler):
+        """/api/stats answers; every other endpoint redirects to another host."""
+
+        def log_message(self, *a):
+            pass
+
+        def do_GET(self):
+            if self.path.startswith("/api/stats"):
+                body = json.dumps(STATS).encode()
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
+            self.send_response(302)
+            self.send_header("Location", target + self.path)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+    mixed = ThreadingHTTPServer(("127.0.0.1", 0), StatsOnly)
+    _t.Thread(target=mixed.serve_forever, args=(0.05,), daemon=True).start()
+    try:
+        cfg = make_config(repeater_url=f"http://127.0.0.1:{mixed.server_address[1]}")
+        stream = MetricsStream(
+            StreamContext(cfg, None, None, Status(), None, tmp_path, threading.Event())
+        )
+        stream.collector.collect_safe()
+        assert seen == []
+    finally:
+        for s in (mixed, origin, other):
+            s.shutdown()

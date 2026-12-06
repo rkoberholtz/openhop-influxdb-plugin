@@ -10,6 +10,87 @@ rename that heading to `## [X.Y.Z] - YYYY-MM-DD` and start a new empty
 
 ## [Unreleased]
 
+## [0.2.6] - 2026-12-06
+
+### Fixed
+- When the Repeater's database read failed (for example "database is locked"),
+  it answered with an empty page. On the first page of an import this skipped
+  the whole gap since the last run (live packets then moved the cursor past
+  it); on a later page it ended the import early and moved its cursor past rows
+  never read; the single CRC read and the list of advert contact types had the
+  same problem. Every empty answer is now read again after 0.5, 1 and 2 s and is
+  trusted only if it stays empty through all three (after a full page, a re-read
+  counts only if that page still reads back, and at least two must count);
+  otherwise the import stops without moving its cursor and is retried later. A failure that lasts through every re-read still
+  looks like "no rows" (see the known limitations in the README).
+- A manual import (`backfill_request_id`) re-imported all history every few
+  minutes, forever, when the Repeater lacked one endpoint (for example
+  `/api/rrd_data`). A missing endpoint is now skipped; a failing source is tried
+  again on its own, 5 attempts in all, and then reported.
+- An unexpected error from Repeater data stopped a manual import for good (its
+  status stayed "importing"). It now fails only that source.
+- `--backfill` shared the service's spool, so running it alongside the service
+  could evict spooled batches the service had already counted as safe. It now
+  uses no spool: it delivers straight to InfluxDB, retrying at least every 5 s
+  through short outages, and only if InfluxDB accepts nothing for 60 s does it
+  stop and exit 1 saying what was not written. It also exits 1 when InfluxDB
+  rejected any imported lines.
+- A packet import that failed part-way started again from the newest page, so a
+  large import with an occasional slow page might never finish. The live
+  stream's import now resumes where it stopped (in the same window, also on a
+  first start, and also reading what arrived meanwhile), and reads the window
+  again from the top if one spot fails after two resumes. If one window fails
+  five imports in a row, the stream stops holding live packets back for it: the
+  skipped window is reported in the log and runtime status (re-import it with
+  `backfill_request_id`). Manual imports retry a failed source from its start.
+- With a small `batch_size`, history pages overflowed the writer queue; the
+  cursors then stopped advancing, and every restart overflowed again. Imports
+  now wait for room in the queue, in the same step as they submit, so imports
+  running at the same time cannot overflow it either.
+- Cursor values waiting to be saved could grow without limit while InfluxDB was
+  unavailable. They are now capped per cursor.
+- An unreadable `state-influxdb.json` was silently replaced, starting the plugin
+  as if freshly installed. A read error is now retried; a file that stays
+  unreadable is kept aside and reported in the runtime status (`state_problem`).
+- `--once` and `--backfill` waited forever on a bad or incomplete config, and
+  `--backfill abc` waited for the Repeater before rejecting its argument. They
+  now exit 2 at once (so does `--dry-run` with an invalid config). They also
+  stop waiting for an unreachable Repeater after 60 s and exit 1, exit 1 when
+  stopped before finishing (also part-way through collection), and `--once`
+  exits 1 when a history source failed (RRD included). The 60 s wait for an
+  unreachable Repeater ends on time.
+- A `config.json` that could not be read or decoded crash-looped the plugin. It
+  is now reported like any invalid config.
+- After a few disconnects, streams always waited 60 s before reconnecting. The
+  wait now resets after a session that ran for a minute.
+- History sources that kept failing were only logged at debug level. Failures
+  other than a missing endpoint are now warnings and show in the runtime status.
+- A shutdown requested while the plugin was still waiting for the Repeater at
+  startup always waited out a full request timeout. The first probe now gives
+  up after 3 s, and a stop during startup starts no streams. (Later probes use
+  `request_timeout_seconds`, so a slow Repeater is still reached.)
+- With spooling off, the spool error was logged again on every retry during an
+  InfluxDB outage. It is now logged once per occurrence (again if it comes back
+  after a recovery), and says why the spool is off; `--backfill`, which never
+  spools, logs plain "retrying" instead.
+
+### Changed
+- The service and `--once` now lock the data directory. A second service waits
+  for the directory to be free (for example while the previous one is still
+  shutting down); `--once` exits 2. A lock file that cannot be opened is
+  reported instead of crashing; one left read-only by another user still
+  works (NFS gets the writable descriptor it needs); on a filesystem without file
+  locking the plugin runs without the lock, as before. `--backfill` and `--dry-run` may still run alongside the service.
+- `--dry-run` no longer touches the spool directory, the state file or
+  `runtime.json`.
+
+### Security
+- Requests to the Repeater (including the metrics collector and the packet
+  WebSocket) no longer follow redirects, so the API key is never sent to another
+  host.
+- A `user:password` inside `repeater_url` or `influx_url` is masked in the log
+  and in `--check-config`.
+
 ## [0.2.5] - 2026-12-06
 
 ### Fixed
@@ -19,13 +100,6 @@ rename that heading to `## [X.Y.Z] - YYYY-MM-DD` and start a new empty
   A pending backlog now only skips the wait once replay is allowed again; until
   then the thread sleeps until the backoff ends or the next flush, whichever is
   first.
-
-### Tests
-- `test_backlog_does_not_spin_during_an_http_backoff` covers the reported
-  sequence and the states around it (spool unwritable, replay failing, queue
-  filling during the backoff) with a writer-cycle count.
-- The randomized fault tests start with a spool backlog, count writer cycles as
-  a general busy-loop tripwire, and restart in a separate process.
 
 ## [0.2.4] - 2026-12-05
 

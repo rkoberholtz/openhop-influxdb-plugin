@@ -55,9 +55,12 @@ class Spool:
     in memory, so a large backlog costs nothing to drain or measure.
     """
 
-    def __init__(self, directory: str | Path, max_bytes: int):
+    def __init__(
+        self, directory: str | Path, max_bytes: int, disabled_reason: str = "spool_max_mb is 0"
+    ):
         self.directory = Path(directory)
         self.max_bytes = max_bytes
+        self.disabled_reason = disabled_reason
         self._lock = threading.Lock()
         self._next = 1
         self.dropped_batches = 0  # lost: evicted at the cap, or corrupt
@@ -131,7 +134,7 @@ class Spool:
         ``timeout`` bounds the wait for the lock (None waits as long as it takes).
         """
         if not self.enabled:
-            raise OSError("spooling is disabled (spool_max_mb is 0)")
+            raise OSError(f"spooling is disabled ({self.disabled_reason})")
         data = gzip.compress(body)
         if len(data) > self.max_bytes:
             # Storing it would evict it straight away: it is not spooled.

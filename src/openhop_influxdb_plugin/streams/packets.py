@@ -4,12 +4,21 @@ import json
 import socket
 import time
 from collections.abc import Iterator
+from dataclasses import dataclass
 from typing import Any
 
 import websocket
 
+from ..config import redact_url
 from ..lineprotocol import Point, seconds_to_ns
-from .base import StreamContext, StreamWorker, wait_for_writer, window_start
+from .base import (
+    StreamContext,
+    StreamWorker,
+    fetch_page,
+    submit_in_chunks,
+    wait_for_writer,
+    window_start,
+)
 
 # MeshCore payload / route type names (openhop_core.protocol constants).
 PAYLOAD_TYPES = {
@@ -52,6 +61,8 @@ STRING_FIELDS = (
 )
 
 BACKFILL_PAGE = 5000
+MAX_RESUMES = 2  # resumes from one spot before the window is read again from the top
+MAX_WINDOW_FAILURES = 5  # failed imports of one window before live packets stop waiting
 RECV_TIMEOUT = 75.0  # server pings every ~30 s; silence beyond this means a dead link
 STATE_KEY = "packets_last_timestamp"
 
@@ -217,16 +228,38 @@ def _fmt_ts(ts: float) -> str:
     return "the beginning" if ts <= 0 else time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(ts))
 
 
-def iter_packet_pages(ctx: StreamContext, since: float) -> Iterator[list[dict[str, Any]]]:
-    """Yield pages of stored packets with timestamp >= since, newest first.
+@dataclass(frozen=True)
+class PagePosition:
+    """Where the next page of a packet import starts, and the (full) page before it."""
+
+    end: float
+    offset: int
+    previous: dict[str, Any]  # request params of the page just read
+
+
+def iter_packet_pages(
+    ctx: StreamContext, since: float, start: PagePosition | None = None
+) -> Iterator[tuple[list[dict[str, Any]], PagePosition | None]]:
+    """Yield (page, position of the next page) for stored packets with timestamp
+    >= since, newest first. The position is None after the last page, and can be
+    passed back as ``start`` to resume an interrupted import there.
 
     Pages are keyed on timestamp (end_timestamp = oldest row of the previous
     page) rather than a growing OFFSET, which stays fast on large tables thanks
     to the Repeater's packets.timestamp index. Boundary rows can repeat; that is
     harmless because rewriting a packet point is idempotent.
     """
-    end: float | None = None
-    offset = 0
+
+    def fetcher(params: dict[str, Any]):
+        def fetch() -> list:
+            page = ctx.api.get("/api/bulk_packets", params)
+            return page if isinstance(page, list) else []
+
+        return fetch
+
+    end: float | None = start.end if start else None
+    offset = start.offset if start else 0
+    previous = fetcher(start.previous) if start else None  # the previous page, if full
     while not ctx.stop.is_set():
         wait_for_writer(ctx)
         params: dict[str, Any] = {
@@ -236,18 +269,21 @@ def iter_packet_pages(ctx: StreamContext, since: float) -> Iterator[list[dict[st
         }
         if end is not None:
             params["end_timestamp"] = end
-        page = ctx.api.get("/api/bulk_packets", params)
-        rows = [r for r in page if isinstance(r, dict)] if isinstance(page, list) else []
+        fetch = fetcher(params)
+        page = fetch_page(ctx, fetch, previous)
+        rows = [r for r in page if isinstance(r, dict)]
         if not rows:
             return
-        yield rows
         if len(page) < BACKFILL_PAGE:
+            yield rows, None
             return
+        previous = fetch
         oldest = min(float(r.get("timestamp") or 0) for r in rows)
         if end is not None and oldest >= end:
             offset += BACKFILL_PAGE  # a whole page shares one timestamp; step past it
         else:
             end, offset = oldest, 0
+        yield rows, PagePosition(end, offset, params)
 
 
 class PacketStream(StreamWorker):
@@ -260,6 +296,12 @@ class PacketStream(StreamWorker):
         self._ws: websocket.WebSocket | None = None
         self.last_ts: float | None = ctx.state.get(STATE_KEY)
         self._last_saved = time.monotonic()
+        # (since, next page, packets so far, newest so far) of an unfinished import
+        self._resume: tuple[float, PagePosition, int, float] | None = None
+        self._resumed_from: PagePosition | None = None  # where the last attempt resumed
+        self._resume_tries = 0
+        self._window_failures: tuple[float, int] | None = None  # (since, failed imports)
+        self._first_window: float | None = None  # first-start window start, until done
 
     def interrupt(self) -> None:
         ws = self._ws
@@ -283,7 +325,9 @@ class PacketStream(StreamWorker):
             points.append(point)
             points.extend(packet_tx_points(record))
             newest = max(newest, float(record["timestamp"]))
-        count = self.ctx.writer.submit(points)
+        # Imports (pages of thousands) wait for room in the queue; a live packet is
+        # one point and must not block the WebSocket reader.
+        count = self.ctx.writer.submit(points) if advance else submit_in_chunks(self.ctx, points)
         if advance and points:
             self._advance(newest)
         return count, newest
@@ -307,23 +351,75 @@ class PacketStream(StreamWorker):
         """
         manual = since is not None
         if not manual:
-            since = (
-                self.last_ts
-                if self.last_ts is not None
-                else window_start(self.ctx.config.initial_backfill_hours, time.time())
-            )
+            if self.last_ts is not None:
+                since = self.last_ts
+            else:  # first start: one window, kept across attempts until done or skipped
+                if self._first_window is None:
+                    self._first_window = window_start(
+                        self.ctx.config.initial_backfill_hours, time.time()
+                    )
+                since = self._first_window
             if since is None:
                 return 0
-        total = 0
-        newest = 0.0
-        for page in iter_packet_pages(self.ctx, since):
-            count, page_newest = self._emit(page, advance=False)
-            total += count
-            newest = max(newest, page_newest)
-            if total and total % 50_000 < len(page):
-                self.log.info("Packet import: %d packets so far", total)
-        if self.ctx.stop.is_set():
-            return total
+        try:
+            # Resume an import of this same window that failed part-way (a slow page,
+            # a lost connection) instead of starting again from the newest page.
+            resume = self._resume if self._resume and self._resume[0] == since else None
+            if resume and resume[1] == self._resumed_from:
+                self._resume_tries += 1
+                if self._resume_tries > MAX_RESUMES:
+                    # The same spot keeps failing (its rows may be gone): start over.
+                    self.log.warning("Packet import keeps failing at one spot; starting it again")
+                    resume = None
+            else:
+                self._resume_tries = 1
+            self._resumed_from = resume[1] if resume else None
+            start, total, newest = resume[1:] if resume else (None, 0, 0.0)
+            if resume:
+                self.log.info("Resuming the packet import after %d packets", total)
+            self._resume = resume  # kept until a page gets further, even if this attempt fails
+            for page, position in iter_packet_pages(self.ctx, since, start):
+                count, page_newest = self._emit(page, advance=False)
+                total += count
+                newest = max(newest, page_newest)
+                if position is not None:
+                    self._resume = (since, position, total, newest)
+                if total and total % 50_000 < len(page):
+                    self.log.info("Packet import: %d packets so far", total)
+            if resume and resume[3] > 0 and not self.ctx.stop.is_set():
+                # Packets stored after the interrupted attempt read its first page are
+                # above the resumed part of the window: read them too.
+                for page, _ in iter_packet_pages(self.ctx, resume[3]):
+                    count, page_newest = self._emit(page, advance=False)
+                    total += count
+                    newest = max(newest, page_newest)
+            if self.ctx.stop.is_set():
+                return total
+            self._resume = None
+            self._resumed_from = None
+        except Exception as exc:
+            if manual:
+                raise  # a manual import counts its own attempts
+            failures = 1
+            if self._window_failures and self._window_failures[0] == since:
+                failures = self._window_failures[1] + 1
+            if failures < MAX_WINDOW_FAILURES:
+                self._window_failures = (since, failures)
+                raise
+            # Liveness: stop holding live packets back for a window that will not
+            # import. Report it; live packets then move the cursor on.
+            self._window_failures = None
+            self._resume = None
+            self._first_window = None
+            message = (
+                f"skipped stored packets since {_fmt_ts(since)} after {failures} failed "
+                f"imports ({exc}); set backfill_request_id to import them later"
+            )
+            self.log.error("Packet import %s", message)
+            self.ctx.status.error(self.stream_name, message, state="running")
+            return 0
+        self._window_failures = None
+        self._first_window = None  # done: from here the cursor decides
         if newest and not manual:
             self._advance(newest)
         if total:
@@ -340,12 +436,20 @@ class PacketStream(StreamWorker):
             header=header,
             timeout=api.timeout,
             sslopt=None if api.verify else {"cert_reqs": 0},
+            redirect_limit=0,  # a redirect would carry X-API-Key to its target
         )
         self._ws = ws
         try:
+            status = ws.getstatus() if hasattr(ws, "getstatus") else 101
+            if status and 300 <= status < 400:
+                # Older websocket-client versions accept a redirect as connected.
+                raise RuntimeError(
+                    f"/ws/packets answered with a redirect (HTTP {status}); not followed. "
+                    "Set repeater_url to the address the Repeater answers on"
+                )
             ws.settimeout(RECV_TIMEOUT)
             self.ctx.status.set_connected(self.stream_name, True)
-            self.log.info("Connected to %s", url)
+            self.log.info("Connected to %s", redact_url(url))
             self.backfill()
             received = 0
             messages = 0

@@ -83,12 +83,18 @@ Notes on the schema:
   only **numeric** values, so names, keys and other strings in those payloads never
   leave the repeater. The only free-text values shipped are packet hashes and paths,
   advert `node_name`, and log `message`.
-- Tokens and passwords are never logged. `--check-config` prints them as `***`.
+- Tokens and passwords are never logged. `--check-config` prints them as `***`,
+  and a `user:password` inside a URL is shown as `***` too.
+- Network: outbound only, to `repeater_url` (REST, WebSocket and SSE) and
+  `influx_url`. The plugin opens no ports, never follows a redirect with the
+  Repeater API key, and does not transmit on the radio. Files: only
+  `$OPENHOP_PLUGIN_DATA` (config, state, spool, `runtime.json` and a lock file).
 
 ## Requirements
 
-- An openHop Repeater with the plugin manager (Repeater ≥ 0.3.0; validated against
-  source `13eb8b2`).
+- An openHop Repeater with the plugin manager, version 1.1.4 or later (the
+  catalogue's `min_repeater_version`; the wheel is validated against source
+  `13eb8b2`).
 - A Repeater **API token**, created in the Repeater web UI. Current Repeater tokens
   are administrator-equivalent, so the plugin config holds an admin credential.
   Treat `config.json` accordingly.
@@ -218,8 +224,15 @@ tags, so InfluxDB overwrites them instead of duplicating. Two ways:
   `backfill_request_id` to any new value (for example today's date), optionally set
   `backfill_hours`, and save with restart. The import runs once in the background;
   `GET /api/plugins/runtime?id=rickelobe.influxdb` shows `backfill` → `done`.
+  A source the Repeater does not have is skipped; one that fails is tried again on
+  its own, 5 attempts in all, and then reported in that status.
 - From a shell: `openhop-influxdb --backfill` (everything) or `--backfill 72`
-  (last 72 hours). It flushes and exits; the running service's cursors are untouched.
+  (last 72 hours). It can run while the service is running: it uses neither the
+  service's spool nor its cursors. It delivers straight to InfluxDB, retrying at
+  least every 5 s through short outages (even if InfluxDB asks to wait longer
+  with `Retry-After`), and exits 0; or it exits 1 saying what was
+  not written (InfluxDB accepted nothing for 60 s) or what InfluxDB rejected, so you
+  can run it again.
 
 The overwrite relies on identical tags. Version 0.1.2 added the `src_pubkey` tag
 to ADVERT packets, so ADVERT points written by 0.1.1 or earlier get no tag on
@@ -288,7 +301,37 @@ on a multi-radio Repeater delete those measurements for the window first, as abo
   spooled as well, so it is replayed on the next start.
 - **Bad config.** Invalid or incomplete config keeps the process alive and reports
   the problem in `runtime.json` and the logs, instead of crash-looping into
-  `FAILED`.
+  `FAILED`. (`--once` and `--backfill` exit with status 2 instead.)
+- **One owner per data directory.** The service (and `--once`) lock
+  `$OPENHOP_PLUGIN_DATA`, so two processes never share the spool and cursors. A
+  second service waits until the directory is free; `--once` exits 2. On a
+  filesystem that does not support file locking, the plugin logs a warning and
+  runs without the lock.
+- **Unreadable state.** If `state-influxdb.json` cannot be read, it is kept as
+  `state-influxdb.json.unreadable-<time>`, the problem is shown as `state_problem`
+  in the runtime status, and the plugin starts without cursors: stored history is
+  imported again, which rewrites points and never duplicates them.
+
+### Known limitations (Repeater-side)
+
+- When its database read fails (for example "database is locked"), the Repeater
+  answers with success and no rows, the same answer as "nothing stored". The
+  plugin reads every empty answer again after 0.5, 1 and 2 s and trusts it only if
+  it stays empty through all three. After a full page, a re-read counts only if
+  that previous page still reads back at the same moment, and at least two of the
+  three must count; otherwise it stops the import without moving its cursor and
+  retries later.
+  A database failure that lasts through every re-read cannot be told apart from
+  "no rows", and its window would be skipped. If the packet import of one window
+  fails five times in a row, the plugin stops holding live packets back for it
+  and reports the skipped window in the log and runtime status; re-import it
+  later with `backfill_request_id`. The Repeater returning an error instead of an
+  empty success would close both gaps.
+- On some Repeater builds `/api/rrd_data` returns 404 even though the source
+  defines it. The RRD import is then skipped (it is also skipped by manual imports).
+- Uploading a wheel in the Repeater web UI may show a network error: the upload
+  request times out in the browser after 10 s while the install continues. Refresh
+  to see the installed version. Catalogue installs use a longer timeout.
 
 ## CLI
 

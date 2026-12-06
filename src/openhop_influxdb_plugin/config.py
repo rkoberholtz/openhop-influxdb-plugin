@@ -4,7 +4,7 @@ import json
 from dataclasses import dataclass, fields
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlsplit
+from urllib.parse import urlsplit, urlunsplit
 
 DEFAULT_CONFIG: dict[str, Any] = {
     "repeater_url": "http://127.0.0.1:8000",
@@ -104,8 +104,21 @@ class PluginConfig:
         out = {}
         for f in fields(self):
             value = getattr(self, f.name)
-            out[f.name] = "***" if f.name in SECRET_KEYS and value else value
+            if f.name in SECRET_KEYS and value:
+                value = "***"
+            elif f.name.endswith("_url"):
+                value = redact_url(value)
+            out[f.name] = value
         return out
+
+
+def redact_url(url: str) -> str:
+    """The URL with any user:password replaced by ***, for logs and displays."""
+    parts = urlsplit(url)
+    if "@" not in parts.netloc:
+        return url
+    host = parts.netloc.rsplit("@", 1)[1]  # keeps the port and any IPv6 brackets
+    return urlunsplit(parts._replace(netloc=f"***@{host}"))
 
 
 def _url(value: Any, name: str, *, required: bool) -> str:
@@ -249,4 +262,6 @@ def load_config(data_dir: str | Path) -> PluginConfig:
             raw = json.loads(path.read_text(encoding="utf-8"))
         except json.JSONDecodeError as exc:
             raise ConfigError(f"config.json is not valid JSON: {exc}") from exc
+        except (OSError, UnicodeDecodeError) as exc:
+            raise ConfigError(f"config.json cannot be read: {exc}") from exc
     return parse_config(raw)

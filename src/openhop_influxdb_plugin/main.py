@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
+import errno
 import json
 import logging
 import os
@@ -11,7 +13,7 @@ import time
 from pathlib import Path
 
 from . import __version__
-from .config import ConfigError, PluginConfig, load_config, parse_hours
+from .config import ConfigError, PluginConfig, load_config, parse_hours, redact_url
 from .lineprotocol import Point, now_ns
 from .repeater_api import RepeaterAPI, RepeaterAPIError, resolve_repeater_tag
 from .spool import Spool
@@ -29,6 +31,81 @@ logger = logging.getLogger("openhop_influxdb")
 
 STATUS_INTERVAL = 15.0
 SHUTDOWN_BUDGET = 4.0  # the plugin manager sends SIGKILL after ~5 s
+TAG_PROBE_TIMEOUT = 3.0  # the first startup probe is short, so an early SIGTERM is prompt
+CLI_REPEATER_WAIT_SECONDS = 60.0  # --once/--backfill give up on the Repeater after this
+BACKFILL_GIVE_UP_SECONDS = 60.0  # --backfill stops when nothing can be saved this long
+BACKFILL_MAX_RETRY_DELAY = 5.0  # ...and retries at least this often meanwhile
+
+
+LOCK_RETRY_SECONDS = 2.0
+
+
+def lock_data_dir(data_dir: Path):
+    """Take the data directory (spool and state) for this process alone.
+
+    Returns (open lock file to keep for the life of the process, None), or
+    (None, why not) if another process holds it or the lock file cannot be opened.
+    """
+    try:
+        import fcntl
+    except ImportError:  # not POSIX: no locking
+        return contextlib.nullcontext(), None
+    path = data_dir / ".lock"
+    try:
+        # Writable where possible (NFS needs it for an exclusive lock); read-only
+        # still works locally, for example on a lock file another user made.
+        fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o644)
+    except PermissionError:
+        try:
+            fd = os.open(path, os.O_RDONLY)
+        except OSError as exc:
+            return None, f"cannot open {path} ({exc}); check its owner and mode"
+    except OSError as exc:
+        return None, f"cannot open {path} ({exc}); check its owner and mode"
+    try:
+        handle = os.fdopen(fd, "rb")  # fails if the path is a directory
+    except OSError as exc:
+        os.close(fd)
+        return None, f"cannot open {path} ({exc}); check its owner and mode"
+    try:
+        fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError as exc:
+        if exc.errno in (errno.EWOULDBLOCK, errno.EAGAIN, errno.EACCES):
+            handle.close()
+            return None, (
+                "another openhop-influxdb process is using this data directory "
+                "(--backfill can run alongside the service)"
+            )
+        # Locking is not supported here (some network, FUSE and container
+        # mounts): run without it, as before the lock existed.
+        logger.warning("Cannot lock %s (%s); running without the lock", path, exc)
+    return handle, None
+
+
+def wait_for_lock(data_dir: Path, stop: threading.Event):
+    """The service waits for the data directory (for example while the previous
+    process is still shutting down) instead of giving up. Returns the lock, or
+    None if stopped first. runtime.json is left to whoever holds the lock."""
+    reported = None
+    while not stop.is_set():
+        lock, problem = lock_data_dir(data_dir)
+        if lock is not None:
+            if reported:
+                logger.info("Data directory is free now; starting")
+            return lock
+        if problem != reported:
+            logger.error("Waiting to start: %s", problem)
+            reported = problem
+            if problem.startswith("cannot open"):  # no other owner: report it ourselves
+                try:
+                    write_runtime_json(
+                        data_dir,
+                        {"updated_at": time.time(), "message": problem, "streams": {}},
+                    )
+                except OSError:
+                    pass
+        stop.wait(LOCK_RETRY_SECONDS)
+    return None
 
 
 def data_dir_from_env(override: str | None) -> Path:
@@ -80,20 +157,37 @@ def idle_until_stopped(stop: threading.Event, data_dir: Path, message: str) -> i
     return 0
 
 
-def wait_for_repeater_tag(api: RepeaterAPI, config: PluginConfig, stop: threading.Event) -> str:
+def wait_for_repeater_tag(
+    api: RepeaterAPI,
+    config: PluginConfig,
+    stop: threading.Event,
+    give_up_after: float | None = None,
+) -> str | None:
+    """The repeater tag, once /api/stats answers. None if ``give_up_after`` seconds
+    pass first (CLI runs), or if stopped."""
     if config.repeater_tag:
         return config.repeater_tag
+    started = time.monotonic()
     backoff = 2.0
+    timeout = min(api.timeout, TAG_PROBE_TIMEOUT)  # first try short: SIGTERM stays prompt
     while not stop.is_set():
         try:
-            stats = api.get_raw("/api/stats")
+            stats = api.get_raw("/api/stats", timeout=timeout)
             if isinstance(stats, dict):
                 return resolve_repeater_tag(stats)
         except RepeaterAPIError as exc:
             logger.warning("Waiting for Repeater API: %s", exc)
-        stop.wait(backoff)
+        timeout = api.timeout  # a slow Repeater gets the configured time after that
+        wait = backoff
+        if give_up_after is not None:
+            left = give_up_after - (time.monotonic() - started)
+            if left <= 0:
+                return None
+            wait = min(wait, left)
+            timeout = max(0.1, min(timeout, left))  # never probe past the deadline
+        stop.wait(wait)
         backoff = min(60.0, backoff * 2)
-    return "repeater"
+    return None
 
 
 def exporter_points(writer: InfluxWriter, status: Status) -> list[Point]:
@@ -170,7 +264,9 @@ def run_once(ctx: StreamContext) -> int:
             logger.error("snapshots: %s", exc)
     if cfg.stream_history:
         try:
-            total += HistoryStream(ctx).poll()
+            history = HistoryStream(ctx)
+            total += history.poll()
+            failures += len(history.failed_sources)  # each logged as it failed
         except Exception as exc:
             failures += 1
             logger.error("history: %s", exc)
@@ -182,6 +278,55 @@ def run_once(ctx: StreamContext) -> int:
             logger.error("packets backfill: %s", exc)
     logger.info("Collected %d points", total)
     return 1 if failures else 0
+
+
+def run_backfill_cli(ctx: StreamContext, hours: int | None) -> int:
+    """--backfill: import, deliver, exit. No spool and no cursors: what cannot be
+    delivered is reported (exit 1) for the user to run again."""
+    writer, stop = ctx.writer, ctx.stop
+    # Retry often enough that a short InfluxDB outage is outlasted, not given up on.
+    writer.max_retry_delay = BACKFILL_MAX_RETRY_DELAY
+    rejected_before = writer.lines_rejected
+    result: dict[str, dict[str, int]] = {}
+
+    def run() -> None:
+        try:
+            result["counts"] = run_backfill(ctx, hours, logger)
+        except Exception:  # reported as a failed run (no counts): exit 1
+            logger.exception("History import failed")
+
+    importer = threading.Thread(target=run, name="backfill", daemon=True)
+    writer.start()
+    importer.start()
+    gave_up = False
+    while importer.is_alive():
+        importer.join(1.0)
+        if not gave_up and writer.stalled_for() > BACKFILL_GIVE_UP_SECONDS:
+            gave_up = True
+            logger.error(
+                "InfluxDB has accepted nothing for %.0f s; stopping the import",
+                BACKFILL_GIVE_UP_SECONDS,
+            )
+            stop.set()  # the import loops and the writer's waits all watch this
+    # Let the writer deliver what is queued (retrying through brief InfluxDB
+    # errors) before closing; give up only on the same rule as during the import.
+    while writer.durable() < writer.ticket() and not stop.is_set():
+        if writer.stalled_for() > BACKFILL_GIVE_UP_SECONDS:
+            logger.error(
+                "InfluxDB has accepted nothing for %.0f s; giving up", BACKFILL_GIVE_UP_SECONDS
+            )
+            break
+        stop.wait(0.2)
+    writer.close(timeout=ctx.config.request_timeout_seconds + 30)
+    counts = result.get("counts")
+    failed = counts is None or any(count < 0 for count in counts.values())
+    lost = writer.unwritten_lines()
+    if lost:
+        logger.error("%d imported lines were not written to InfluxDB; run --backfill again", lost)
+    rejected = writer.lines_rejected - rejected_before
+    if rejected:
+        logger.error("InfluxDB rejected %d imported lines (see the errors above)", rejected)
+    return 1 if failed or lost or rejected or stop.is_set() else 0
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -202,10 +347,19 @@ def main(argv: list[str] | None = None) -> int:
     signal.signal(signal.SIGTERM, handle_signal)
     signal.signal(signal.SIGINT, handle_signal)
 
+    cli = args.once or args.backfill is not None  # a run that ends, not the service
+    hours = None
+    if args.backfill is not None:
+        try:
+            hours = parse_hours(args.backfill, "--backfill")
+        except ConfigError as exc:
+            print(exc, file=sys.stderr)
+            return 2
+
     try:
         config = load_config(data_dir)
     except ConfigError as exc:
-        if args.check_config:
+        if args.check_config or cli or args.dry_run:
             print(f"config error: {exc}", file=sys.stderr)
             return 2
         return idle_until_stopped(stop, data_dir, f"Invalid config.json: {exc}")
@@ -217,16 +371,37 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if not config.influx_configured and not args.dry_run:
-        return idle_until_stopped(
-            stop,
-            data_dir,
-            "influx_url is not set; open Plugins → InfluxDB Exporter → Settings to configure it",
+        message = (
+            "influx_url is not set; open Plugins → InfluxDB Exporter → Settings to configure it"
         )
+        if cli:
+            print(message, file=sys.stderr)
+            return 2
+        return idle_until_stopped(stop, data_dir, message)
+
+    # The service and --once own the spool and state; one process at a time.
+    # --backfill and --dry-run touch neither, so they may run alongside.
+    owns_data = not args.dry_run and args.backfill is None
+    lock = contextlib.nullcontext()
+    if owns_data and cli:  # --once: report and exit
+        lock, problem = lock_data_dir(data_dir)
+        if lock is None:
+            print(problem, file=sys.stderr)
+            return 2
+    elif owns_data:  # the service: wait for the directory to be free
+        lock = wait_for_lock(data_dir, stop)
+        if lock is None:
+            return 0
 
     logger.info("openhop-influxdb %s starting (data dir %s)", __version__, data_dir)
     status = Status()
     api = RepeaterAPI(config)
-    spool = Spool(data_dir / "spool", config.spool_max_mb * 1024 * 1024)
+    # --backfill and --dry-run never use the service's spool (spool size 0: disabled).
+    spool = Spool(
+        data_dir / "spool",
+        config.spool_max_mb * 1024 * 1024 if owns_data else 0,
+        disabled_reason="spool_max_mb is 0" if owns_data else None,  # None: off on purpose
+    )
     writer = InfluxWriter(config, spool, dry_run=args.dry_run)
     # Dry runs ship nothing and manual backfills leave cursors to the service.
     state = PersistentState(
@@ -236,31 +411,24 @@ def main(argv: list[str] | None = None) -> int:
     ctx = StreamContext(config, api, writer, status, state, data_dir, stop)
 
     status.message = "waiting for Repeater API"
-    tag = wait_for_repeater_tag(api, config, stop)
+    tag = wait_for_repeater_tag(
+        api, config, stop, give_up_after=CLI_REPEATER_WAIT_SECONDS if cli else None
+    )
+    if stop.is_set():  # stopped during startup: start nothing
+        return 1 if cli else 0  # a CLI run that did not finish is not a success
+    if tag is None:  # only CLI runs give up
+        logger.error(
+            "The Repeater API at %s did not answer within %.0f s",
+            redact_url(config.repeater_url),
+            CLI_REPEATER_WAIT_SECONDS,
+        )
+        return 1
     writer.default_tags = {"repeater": tag}
     status.repeater_tag = tag
     logger.info("Tagging all points with repeater=%s", tag)
 
     if args.backfill is not None:
-        try:
-            hours = parse_hours(args.backfill, "--backfill")
-        except ConfigError as exc:
-            print(exc, file=sys.stderr)
-            return 2
-        writer.start()
-        counts = run_backfill(ctx, hours, logger)
-        # No cursors to fall back on here: keep (spool) everything, however long.
-        writer.close(timeout=config.request_timeout_seconds + 30, keep_everything=True)
-        failed = [name for name, count in counts.items() if count < 0]
-        if writer.stats()["spool_files"]:
-            logger.warning("Some data could not be written yet and is spooled for the service")
-        lost = writer.ticket() - writer.durable()
-        if lost:
-            logger.error(
-                "%d imported lines could be neither written nor spooled; run --backfill again",
-                lost,
-            )
-        return 1 if failed or lost or stop.is_set() else 0
+        return run_backfill_cli(ctx, hours)
 
     if args.once:
         writer.start()
@@ -268,7 +436,7 @@ def main(argv: list[str] | None = None) -> int:
         writer.close(timeout=config.request_timeout_seconds + 5)
         if not state.save():
             return 1  # the cursors did not reach the disk; the next run repeats work
-        return code
+        return 1 if stop.is_set() else code  # interrupted: not a complete run
 
     writer.start()
     streams = build_streams(ctx, once=False)
@@ -283,7 +451,13 @@ def main(argv: list[str] | None = None) -> int:
     while not stop.is_set():
         try:
             writer.submit(exporter_points(writer, status))
-            write_runtime_json(data_dir, status.snapshot({"writer": writer.stats()}))
+            if owns_data:  # a dry run leaves runtime.json to the real service
+                write_runtime_json(
+                    data_dir,
+                    status.snapshot(
+                        {"writer": writer.stats(), "state_problem": state.load_problem}
+                    ),
+                )
         except Exception:
             logger.exception("Failed to update runtime status")
         stop.wait(STATUS_INTERVAL)
@@ -297,7 +471,11 @@ def main(argv: list[str] | None = None) -> int:
     saved = state.save()
     status.message = "stopped"
     try:
-        write_runtime_json(data_dir, status.snapshot({"writer": writer.stats()}))
+        if owns_data:
+            write_runtime_json(
+                data_dir,
+                status.snapshot({"writer": writer.stats(), "state_problem": state.load_problem}),
+            )
     except OSError:
         pass
     api.close()

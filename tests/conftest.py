@@ -144,6 +144,12 @@ class FakeRepeater:
         self.token = "secret-token"
         self.packets = list(PACKETS)
         self.rrd_source = "rrd"
+        # path -> 1-based request numbers (per path) answered like the Repeater does
+        # when its database read fails: success, with no rows.
+        self.db_errors: dict[str, set[int]] = {}
+        # path -> (HTTP status, request numbers or None for every request)
+        self.http_errors: dict[str, tuple[int, set[int] | None]] = {}
+        self._calls: dict[str, int] = {}
         outer = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -156,6 +162,24 @@ class FakeRepeater:
                 outer.requests.append((parts.path, query, dict(self.headers)))
                 if self.headers.get("X-API-Key") != outer.token:
                     return self._json(401, {"error": "unauthorized"})
+                n = outer._calls[parts.path] = outer._calls.get(parts.path, 0) + 1
+                code, which = outer.http_errors.get(parts.path, (0, set()))
+                if code and (which is None or n in which):
+                    return self._json(code, {"error": "injected"})
+                if n in outer.db_errors.get(parts.path, ()) and parts.path == "/api/stats":
+                    # get_neighbors() failing inside /api/stats: no neighbors
+                    return self._json(200, dict(STATS, neighbors={}))
+                if n in outer.db_errors.get(parts.path, ()):
+                    empty = (
+                        []
+                        if parts.path
+                        not in (
+                            "/api/noise_floor_history",
+                            "/api/crc_error_history",
+                        )
+                        else {"history": []}
+                    )
+                    return self._json(200, {"success": True, "data": empty})
                 if parts.path == "/api/stats":
                     return self._json(200, STATS)
                 if parts.path == "/api/gps":
@@ -291,6 +315,15 @@ class FakeInflux:
     def close(self):
         self.release.set()
         self.server.shutdown()
+
+
+@pytest.fixture(autouse=True)
+def fast_empty_page_checks(monkeypatch):
+    """Empty pages are re-read a few seconds apart in production; tests that check
+    that timing set the delays themselves."""
+    monkeypatch.setattr(
+        "openhop_influxdb_plugin.streams.base.EMPTY_PAGE_RETRY_DELAYS", (0.01, 0.01, 0.01)
+    )
 
 
 @pytest.fixture

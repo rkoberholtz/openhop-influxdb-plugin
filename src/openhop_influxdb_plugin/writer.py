@@ -64,7 +64,8 @@ class InfluxWriter:
        so a late result from a former owner is ignored.
     3. A batch that could be neither delivered nor spooled is held and retried
        before anything newer (held batches stay in sequence order), after a delay
-       of 1 s doubling to MAX_HELD_RETRY_SECONDS. The writer thread waits out that
+       of 1 s doubling to MAX_HELD_RETRY_SECONDS (or ``max_retry_delay`` if that is
+       lower, as under ``--backfill``). The writer thread waits out that
        delay even when the queue is full, and ``close()`` interrupts the wait.
        The writer thread never spins: it skips its wait only for work that can
        run now, which is a full queue, a held batch whose delay is over, or a
@@ -74,8 +75,7 @@ class InfluxWriter:
        stays below the first of them for the rest of the process.
     5. ``close()`` returns within its timeout plus at most one request or spool
        write (it starts nothing new once the timeout has passed, except with
-       ``keep_everything``, used by ``--backfill``, which has no cursors to fall
-       back on), never raises (an unexpected error is logged and that batch left
+       ``keep_everything``), never raises (an unexpected error is logged and that batch left
        unresolved), and leaves anything it could not save unresolved so cursors
        saved afterwards stay behind it.
     6. The spool (see ``Spool``) counts a batch as stored only once the file and
@@ -83,6 +83,41 @@ class InfluxWriter:
        loses data only at its size cap or to corrupt gzip data (both counted in
        ``spool_batches_dropped``), and never lets an unreadable file hold up the
        files behind it; such a file is set aside and tried again at every start.
+    7. Stream cursors (packets, history) move only past a window read completely,
+       and live packets move the packet cursor only after that window's import
+       has finished. The Repeater answers a failed database read with an empty
+       success, so every empty answer (a page, the single CRC read, the list of
+       advert contact types) is read again after each wait in
+       ``streams.base.EMPTY_PAGE_RETRY_DELAYS`` (3.5 s in all) and counts as
+       empty only if it stays empty through all of them, with at least
+       ``EMPTY_PAGE_CONFIRMATIONS`` re-reads that count (after a full page, a
+       re-read counts only when that previous page still reads back).
+       Otherwise the import fails and its cursor stays put. A resumed packet
+       import also reads the part of its window that is newer than where the
+       interrupted attempt started. Liveness: if the live packet stream's import
+       of one window fails ``MAX_WINDOW_FAILURES`` times in a row, the stream
+       stops waiting for it, reports the skipped window (error log and runtime
+       status) and lets live packets flow again. Imports wait for room in the
+       writer queue in the same step as they submit, so imports running at the
+       same time never overflow it. Known limitation: a database failure that
+       lasts through every re-read looks exactly like "no rows".
+       Pending cursor values kept in memory while waiting for ``durable()`` are
+       bounded per key.
+    8. Manual imports (``backfill_request_id``, ``--backfill``) finish. A source
+       the Repeater does not have (HTTP 404) is skipped, not retried. A failing
+       source is tried again on its own, from its start, for at most
+       ``BackfillRequestWorker.MAX_ATTEMPTS`` attempts in all, and an unexpected
+       error fails only that source. The live packet stream's import, interrupted part-way,
+       resumes where it stopped (same window), at most ``MAX_RESUMES`` times in a
+       row before starting the window again. ``--backfill`` never writes to the
+       service's spool (it may run alongside the service): it waits for what it
+       queued to be delivered, retrying at least every ``BACKFILL_MAX_RETRY_DELAY``
+       seconds, gives up only after InfluxDB has accepted nothing for
+       ``BACKFILL_GIVE_UP_SECONDS``, and exits non-zero if any line was not written
+       or was rejected by InfluxDB. ``--once`` and ``--backfill`` exit non-zero when
+       stopped before finishing, and ``--once`` when any source failed. The
+       service waits for the data-directory lock rather than
+       sharing the spool and cursors with another process.
     """
 
     def __init__(
@@ -99,6 +134,9 @@ class InfluxWriter:
         self.out = out or sys.stdout
         self.default_tags: dict[str, str] = {}
         self.batch_size = config.batch_size
+        # Longest wait between retries of a failed send or a held batch. --backfill
+        # lowers it so it keeps trying within its give-up window.
+        self.max_retry_delay = MAX_BACKOFF_SECONDS
         if spool.enabled and not dry_run:
             # A batch must fit in the spool, or an outage would hold it forever. Allow
             # 1 KiB per line before compression, which leaves room for several batches.
@@ -120,9 +158,11 @@ class InfluxWriter:
         self._inflight: dict[int, Batch] = {}  # every unresolved batch, by id
         self._held: deque[Batch] = deque()  # unresolved and waiting for a retry
         self._lost_from: int | None = None  # first sequence number dropped on overflow
+        self._room_waiters = 0  # imports blocked in submit_when_room
         self._held_delay = 0.0  # grows while held batches keep failing
         self._retry_held_at = 0.0  # monotonic time before which _run() leaves them alone
         self._backlog = False  # the spool still had batches when the last drain ended
+        self._stalled_since: float | None = None  # first hold since the last success
         self._cond = threading.Condition()
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
@@ -137,6 +177,7 @@ class InfluxWriter:
         self.lines_rejected = 0
         self.lines_dropped_queue = 0
         self.last_error: str | None = None
+        self._last_spool_error: str | None = None
         self.last_success: float | None = None
 
     # -- producer side -------------------------------------------------------
@@ -146,23 +187,49 @@ class InfluxWriter:
         if not lines:
             return 0
         with self._cond:
-            self._queue.extend(lines)
-            self._submitted += len(lines)
-            overflow = len(self._queue) - self.max_queue
-            for _ in range(max(0, overflow)):
-                self._queue.popleft()
-            if overflow > 0:
-                if self._lost_from is None:
-                    self._lost_from = self._taken + 1
-                    logger.error(
-                        "Writer queue full; dropping the oldest lines. Resume cursors stay "
-                        "where they are until restart, which fetches that data again"
-                    )
-                self._taken += overflow  # lost: durable() never passes them
-                self.lines_dropped_queue += overflow
-            if len(self._queue) >= self.batch_size:
-                self._cond.notify()
+            self._enqueue(lines)
         return len(lines)
+
+    def submit_when_room(self, points: Iterable[Point], stop: threading.Event) -> int:
+        """Submit once the queue has room for these lines with half of it to spare
+        (for live data), waiting if needed. The check and the submit are one step
+        under the lock, so imports running at the same time never overflow it.
+        Returns 0 without submitting if ``stop`` is set while waiting."""
+        lines = [line for p in points if (line := encode(p, self.default_tags)) is not None]
+        if not lines:
+            return 0
+        room = max(len(lines), self.max_queue // 2)
+        with self._cond:
+            while len(self._queue) + len(lines) > room:
+                if stop.is_set():
+                    return 0
+                self._room_waiters += 1
+                try:
+                    self._cond.wait(timeout=0.2)
+                finally:
+                    self._room_waiters -= 1
+            self._enqueue(lines)
+        return len(lines)
+
+    def _enqueue(self, lines: list[str]) -> None:
+        """Add lines to the queue (caller holds the lock), dropping the oldest on
+        overflow, which then counts as lost (guarantee 4)."""
+        self._queue.extend(lines)
+        self._submitted += len(lines)
+        overflow = len(self._queue) - self.max_queue
+        for _ in range(max(0, overflow)):
+            self._queue.popleft()
+        if overflow > 0:
+            if self._lost_from is None:
+                self._lost_from = self._taken + 1
+                logger.error(
+                    "Writer queue full; dropping the oldest lines. Resume cursors stay "
+                    "where they are until restart, which fetches that data again"
+                )
+            self._taken += overflow  # lost: durable() never passes them
+            self.lines_dropped_queue += overflow
+        if len(self._queue) >= self.batch_size:
+            self._cond.notify()
 
     def queued(self) -> int:
         with self._cond:
@@ -172,6 +239,21 @@ class InfluxWriter:
         """Sequence number of the newest line submitted so far."""
         with self._cond:
             return self._submitted
+
+    def unwritten_lines(self) -> int:
+        """Lines neither delivered, rejected nor spooled: still queued or unresolved
+        in a batch, plus any dropped on overflow."""
+        with self._cond:
+            in_batches = sum(b.line_count for b in self._inflight.values())
+            return len(self._queue) + in_batches + self.lines_dropped_queue
+
+    def stalled_for(self) -> float:
+        """Seconds since a batch could last be neither delivered nor spooled without
+        anything succeeding since (0 when nothing is stuck)."""
+        with self._cond:
+            if self._stalled_since is None:
+                return 0.0
+            return time.monotonic() - self._stalled_since
 
     def durable(self) -> int:
         """Every line up to this sequence number is delivered, rejected or spooled."""
@@ -195,8 +277,8 @@ class InfluxWriter:
         Whatever can be neither delivered nor spooled stays unresolved, so cursors
         saved afterwards stay behind it and the next start fetches it again. Once
         the timeout has passed nothing new is started, unless ``keep_everything``
-        (for runs with no cursors to fall back on, like ``--backfill``): then the
-        rest is still spooled, however long that takes.
+        (for a caller with no cursors to fall back on): then the rest is still
+        spooled, however long that takes.
         """
         deadline = time.monotonic() + timeout
         spool_deadline = float("inf") if keep_everything else deadline
@@ -253,6 +335,8 @@ class InfluxWriter:
             if not n:
                 return None
             lines = [self._queue.popleft() for _ in range(n)]
+            if self._room_waiters:
+                self._cond.notify_all()  # imports waiting for room in the queue
             self._batch_ids += 1
             batch = Batch(self._batch_ids, self._taken + 1, "\n".join(lines).encode(), owner)
             self._inflight[batch.id] = batch
@@ -274,17 +358,22 @@ class InfluxWriter:
             if resolved:
                 batch.owner = None
                 self._inflight.pop(batch.id, None)
+                self._stalled_since = None
                 if not self._held:
                     self._held_delay = 0.0
             elif retry:
                 batch.owner = None
+                if self._stalled_since is None:
+                    self._stalled_since = time.monotonic()
                 at = len(self._held)
                 while at and self._held[at - 1].first > batch.first:
                     at -= 1
                 self._held.insert(at, batch)  # oldest first, so nothing overtakes it
                 # Not tied to the InfluxDB backoff (Retry-After can be 10 minutes): a
                 # retry also tries the spool, which may work again much sooner.
-                self._held_delay = min(MAX_HELD_RETRY_SECONDS, max(1.0, self._held_delay * 2))
+                self._held_delay = min(
+                    MAX_HELD_RETRY_SECONDS, self.max_retry_delay, max(1.0, self._held_delay * 2)
+                )
                 self._retry_held_at = time.monotonic() + self._held_delay
             # else: close() gives up on it; it stays in _inflight, unresolved.
 
@@ -316,6 +405,8 @@ class InfluxWriter:
         """Spool a batch. False means it is not known to be on disk, so not safe."""
         if self.dry_run:
             return True  # dry runs never touch the real spool
+        if not self.spool.enabled and self.spool.disabled_reason is None:
+            return False  # no spool on purpose (--backfill): nothing to report
         try:
             # close() must not wait past its deadline behind a write stuck in the spool.
             timeout = None  # wait as long as it takes (no deadline, or keep_everything)
@@ -328,12 +419,21 @@ class InfluxWriter:
         except OSError as exc:
             self._note_spool_error(str(exc))
             return False
+        self._last_spool_error = None  # it works again: log the next problem anew
         return True
+
+    def _retry_action(self) -> str:
+        if self.spool.enabled and not self.dry_run:
+            return "spooling and retrying"
+        return "retrying"
 
     def _note_spool_error(self, detail: str) -> None:
         message = f"Could not write to the spool: {detail}"
-        if message != self.last_error:
+        # Logged once per distinct problem: it alternates with the InfluxDB error
+        # in last_error, so that cannot be what decides.
+        if message != self._last_spool_error:
             logger.error("%s; keeping the batch in memory to retry", message)
+        self._last_spool_error = message
         self.last_error = message
 
     # -- writer thread -------------------------------------------------------
@@ -562,6 +662,7 @@ class InfluxWriter:
         return self._record_retry(hint, retry_after)
 
     def _record_success(self, line_count: int) -> None:
+        self._last_spool_error = None  # recovered: a later spool problem is logged anew
         self.lines_written += line_count
         self.batches_written += 1
         self.last_success = time.time()
@@ -571,13 +672,21 @@ class InfluxWriter:
     def _record_retry(self, message: str, retry_after: str | None = None) -> Outcome:
         self.write_errors += 1
         if message != self.last_error:
-            logger.warning("%s; spooling and retrying", message)
+            logger.warning("%s; %s", message, self._retry_action())
         self.last_error = message
-        self._backoff = min(MAX_BACKOFF_SECONDS, max(1.0, self._backoff * 2))
+        self._backoff = min(MAX_BACKOFF_SECONDS, self.max_retry_delay, max(1.0, self._backoff * 2))
         delay = self._backoff
         if retry_after:
             try:
-                delay = min(MAX_BACKOFF_SECONDS * 5, max(delay, float(retry_after)))
+                # Retry-After is honoured up to 10 min, except under a lowered retry
+                # ceiling: --backfill retries at least every max_retry_delay, even
+                # if InfluxDB asks it to wait longer (documented).
+                ceiling = (
+                    self.max_retry_delay
+                    if self.max_retry_delay < MAX_BACKOFF_SECONDS
+                    else MAX_BACKOFF_SECONDS * 5
+                )
+                delay = min(ceiling, max(delay, float(retry_after)))
             except ValueError:
                 pass
         self._backoff_until = time.monotonic() + delay

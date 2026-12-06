@@ -10,6 +10,11 @@ rename that heading to `## [X.Y.Z] - YYYY-MM-DD` and start a new empty
 
 ## [Unreleased]
 
+### Added
+
+- `scripts/acceptance.sh` runs the openHop catalogue's acceptance checks for
+  this plugin against a local or released wheel on Python 3.10 and 3.11.
+
 ## [0.2.6] - 2026-12-06
 
 ### Fixed

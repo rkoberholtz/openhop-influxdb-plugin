@@ -358,6 +358,9 @@ python3 -m venv .venv && .venv/bin/pip install -e '.[dev]'
 git clone --no-checkout https://github.com/openhop-dev/openhop_repeater.git repeater-source
 git -C repeater-source checkout --detach 13eb8b2ea8b1cdb4a07ed6e282dc99e3aa8a5a8b
 PYTHONPATH=repeater-source .venv/bin/python scripts/validate_wheel.py dist/*.whl
+
+# Run the catalogue reviewer's acceptance checks (needs uv; see the script header)
+scripts/acceptance.sh            # the wheel in dist/; or pass a .whl or a released X.Y.Z
 ```
 
 ### Releasing

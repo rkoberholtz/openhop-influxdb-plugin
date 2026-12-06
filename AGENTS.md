@@ -1,7 +1,7 @@
 # openhop-repeater-influxdb-plugin
 
-General rules: `../development_bestpractices/AGENTS.md`. This file adds the
-plugin-specific detail and wins where the two conflict.
+The maintainer keeps general development rules outside this repo. This file
+adds the plugin-specific detail and wins where the two conflict.
 
 Guidance for agents working in this repo. The plugin is listed in the openhop
 plugin catalogue. Catalogue review tests the published wheel with fault

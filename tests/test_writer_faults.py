@@ -14,6 +14,8 @@ import gzip
 import os
 import random
 import stat
+import subprocess
+import sys
 import threading
 import time
 from pathlib import Path
@@ -27,6 +29,27 @@ from openhop_influxdb_plugin.state import PersistentState
 from openhop_influxdb_plugin.writer import WORKER, InfluxWriter
 
 CURSOR = "cursor"
+
+# A restarted plugin process: same files on disk, nothing else shared. Prints the
+# saved cursor and how many spool files are left after replaying.
+_REPLAY = """
+import sys
+from pathlib import Path
+from openhop_influxdb_plugin.config import parse_config
+from openhop_influxdb_plugin.spool import Spool
+from openhop_influxdb_plugin.state import PersistentState
+from openhop_influxdb_plugin.writer import InfluxWriter
+
+url, home = sys.argv[1], Path(sys.argv[2])
+cfg = parse_config({"influx_url": url, "influx_org": "org", "influx_token": "itok"})
+saved = PersistentState(home / "state.json").get("cursor") or 0
+writer = InfluxWriter(cfg, Spool(home / "spool", 10 * 1024 * 1024))
+for _ in range(200):  # replay runs in slices: cycle until the spool is empty
+    writer._cycle()
+    if not writer.spool.stats()[0]:
+        break
+print(saved, writer.spool.stats()[0])
+"""
 
 
 # -- helpers ---------------------------------------------------------------------------
@@ -476,6 +499,13 @@ def test_random_faults_then_restart(make_config, influx, tmp_path, monkeypatch, 
     state = PersistentState(tmp_path / "state.json")
     state.durable = w.durable
     influx.responses = [rng.choice([204, 204, 503, 500, 429]) for _ in range(500)]
+    # A spool backlog from "before", replayed in tiny slices so replay, outage and
+    # new data interleave.
+    from openhop_influxdb_plugin import writer as writer_mod
+
+    monkeypatch.setattr(writer_mod, "DRAIN_SLICE_SECONDS", rng.choice([0.01, 1.0]))
+    for j in range(rng.randint(0, 6)):
+        w.spool.put(f"m v={10_000 + j} {10_000 + j}".encode())
 
     real_put = w.spool.put
     fail_rate = rng.choice([0.0, 0.3, 1.0])
@@ -489,6 +519,16 @@ def test_random_faults_then_restart(make_config, influx, tmp_path, monkeypatch, 
     errors: list[BaseException] = []
     monkeypatch.setattr(threading, "excepthook", lambda args: errors.append(args.exc_value))
 
+    cycles = 0
+    real_cycle = w._cycle
+
+    def counting_cycle():
+        nonlocal cycles
+        cycles += 1
+        real_cycle()
+
+    w._cycle = counting_cycle
+    run_started = time.monotonic()
     w.start()
     n = 0
     for _ in range(rng.randint(1, 8)):
@@ -498,6 +538,10 @@ def test_random_faults_then_restart(make_config, influx, tmp_path, monkeypatch, 
         state.set(CURSOR, n, after=w.ticket())
         time.sleep(rng.choice([0, 0.01, 0.1]))
         state.save()
+    # Busy-loop tripwire: real work needs a handful of cycles per burst; a spin
+    # runs tens of thousands per second.
+    elapsed = time.monotonic() - run_started
+    assert cycles < 50 + 100 * elapsed, f"{cycles} writer cycles in {elapsed:.2f} s"
     started = time.monotonic()
     w.close(timeout=rng.choice([0.3, 1.0]))
     assert time.monotonic() - started < 1.0 + 1 + 3  # timeout + one request + slack
@@ -505,12 +549,19 @@ def test_random_faults_then_restart(make_config, influx, tmp_path, monkeypatch, 
     assert not errors
     assert_safe(w, influx, spool_dir)
 
-    # Restart: a new process replays the spool with InfluxDB healthy.
-    saved = PersistentState(tmp_path / "state.json").get(CURSOR) or 0
+    # Restart in a separate process: it reads the cursor and replays the spool
+    # from disk, with InfluxDB healthy.
     influx.responses = []
-    w2 = make_writer(make_config, influx.url, tmp_path)
-    w2._cycle()
-    assert w2.spool.stats()[0] == 0
+    out = subprocess.run(
+        [sys.executable, "-c", _REPLAY, influx.url, str(tmp_path)],
+        capture_output=True,
+        text=True,
+        timeout=60,
+        env={**os.environ, "PYTHONPATH": os.pathsep.join(sys.path)},
+        check=True,
+    )
+    saved, left = (int(x) for x in out.stdout.split()[-2:])
+    assert left == 0
     missing = set(range(1, saved + 1)) - values(influx.lines)
     assert not missing, f"cursor {saved} on disk but {sorted(missing)[:5]} never arrived"
 
@@ -889,3 +940,80 @@ def test_writer_marks_a_failed_replay(make_config, influx, tmp_path):
     w.spool.max_bytes = w.spool.stats()[1] + 5
     w.spool.put(b"m v=3 3")
     assert spooled(tmp_path / "spool") == {2, 3}  # 1 (the oldest) went, as documented
+
+
+@pytest.mark.parametrize(
+    "case", ["working_spool", "unwritable_spool", "replay_fails", "queue_fills"]
+)
+def test_backlog_does_not_spin_during_an_http_backoff(
+    make_config, influx, tmp_path, monkeypatch, case
+):
+    """The reviewer's sequence (working_spool): a replay slice ends with backlog
+    left, then a fresh batch gets 503 and is spooled. Around it: the spool cannot
+    take the fresh batch (it is held), the replay itself is what fails, and more
+    data arrives during the backoff. In every case the writer must wait, not spin,
+    then deliver everything once InfluxDB is back."""
+    from openhop_influxdb_plugin import writer as writer_mod
+
+    monkeypatch.setattr(writer_mod, "DRAIN_SLICE_SECONDS", 0.05)
+    # A failed replay leaves no backlog flag, so the spool is picked up again at
+    # the next regular flush: keep that short there. Elsewhere 30 s, so only the
+    # backlog/held paths can explain prompt delivery after the backoff.
+    flush = 2 if case == "replay_fails" else 30
+    w = make_writer(make_config, influx.url, tmp_path, batch_size=2, flush_interval_seconds=flush)
+    backlog = {100, 101, 102}
+    for i in sorted(backlog):
+        w.spool.put(f"m v={i} {i}".encode())
+    real_post = w._session.post
+    posts = 0
+
+    def post(url, **kwargs):
+        nonlocal posts
+        posts += 1
+        if posts == 1:
+            time.sleep(0.1)  # the first replay outlasts the slice: backlog left
+        return real_post(url, **kwargs)
+
+    monkeypatch.setattr(w._session, "post", post)
+    # replay_fails: the first replay gets 503. Otherwise it works and the fresh
+    # batch gets 503.
+    influx.responses = [503] if case == "replay_fails" else [204, 503]
+    fault = SpoolFault(monkeypatch, tmp_path / "spool")
+    cycles = 0
+    real_cycle = w._cycle
+
+    def counting_cycle():
+        nonlocal cycles
+        cycles += 1
+        real_cycle()
+
+    w._cycle = counting_cycle
+    fresh = {1, 2}
+    w.submit(point(i) for i in sorted(fresh))
+    if case == "unwritable_spool":
+        fault.apply("write")  # the fresh batch cannot be spooled: it is held
+    real_cycle()
+    assert w._backoff_until > time.monotonic()  # InfluxDB is in backoff now
+    if case == "unwritable_spool":
+        assert w._held
+    w.start()
+    if case == "queue_fills":
+        more = set(range(10, 20))  # five full batches arrive during the backoff
+        w.submit(point(i) for i in sorted(more))
+        fresh |= more
+        time.sleep(0.1)  # let the writer spool them
+    before = cycles
+    time.sleep(0.3)
+    assert cycles - before <= 2, f"{cycles - before} cycles in 0.3 s during the backoff"
+    if case == "unwritable_spool":
+        fault.active = False  # the disk recovers
+    # Once the backoff ends, everything goes through without waiting for the
+    # 30 s flush.
+    deadline = time.monotonic() + 8
+    while (w.spool.stats()[0] or w.durable() < w.ticket()) and time.monotonic() < deadline:
+        time.sleep(0.05)
+    started = time.monotonic()
+    w.close(timeout=1)
+    assert time.monotonic() - started < 1.5
+    assert backlog | fresh <= values(influx.lines)
+    assert w.spool.stats()[0] == 0 and w.durable() == w.ticket()

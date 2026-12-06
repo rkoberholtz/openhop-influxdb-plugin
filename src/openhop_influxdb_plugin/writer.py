@@ -66,6 +66,10 @@ class InfluxWriter:
        before anything newer (held batches stay in sequence order), after a delay
        of 1 s doubling to MAX_HELD_RETRY_SECONDS. The writer thread waits out that
        delay even when the queue is full, and ``close()`` interrupts the wait.
+       The writer thread never spins: it skips its wait only for work that can
+       run now, which is a full queue, a held batch whose delay is over, or a
+       spool backlog outside the InfluxDB backoff (replay never runs during the
+       backoff, so a backlog then waits for the backoff to end).
     4. Lines dropped because the queue overflowed are never safe: ``durable()``
        stays below the first of them for the rest of the process.
     5. ``close()`` returns within its timeout plus at most one request or spool
@@ -345,10 +349,16 @@ class InfluxWriter:
                     self._cond.wait(timeout=self._retry_held_at - now)
                     continue
                 remaining = self.flush_interval - (now - last_flush)
-                # A held batch whose delay is over, or a spool backlog: carry on now.
-                busy = bool(self._held) or self._backlog
+                in_backoff = now < self._backoff_until
+                # Work that can run now: a held batch whose delay is over, or more
+                # spool backlog, but only outside the InfluxDB backoff: _cycle() does
+                # not replay during it, so the backlog would never clear (a spin).
+                busy = bool(self._held) or (self._backlog and not in_backoff)
                 if not busy and len(self._queue) < self.batch_size and remaining > 0:
-                    self._cond.wait(timeout=remaining)
+                    wait = remaining
+                    if self._backlog:  # resume the replay as soon as the backoff ends
+                        wait = min(wait, max(0.01, self._backoff_until - now))
+                    self._cond.wait(timeout=wait)
                     if len(self._queue) < self.batch_size:
                         if time.monotonic() - last_flush < self.flush_interval:
                             continue  # woken early (close, or a submit below a batch)

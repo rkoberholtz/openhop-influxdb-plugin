@@ -10,6 +10,23 @@ rename that heading to `## [X.Y.Z] - YYYY-MM-DD` and start a new empty
 
 ## [Unreleased]
 
+## [0.2.5] - 2026-12-06
+
+### Fixed
+- When a spool replay slice ended with files left and a new batch then hit an
+  InfluxDB error, the writer thread spun at full CPU until the backoff ended
+  (replay does not run during a backoff, so the pending backlog never cleared).
+  A pending backlog now only skips the wait once replay is allowed again; until
+  then the thread sleeps until the backoff ends or the next flush, whichever is
+  first.
+
+### Tests
+- `test_backlog_does_not_spin_during_an_http_backoff` covers the reported
+  sequence and the states around it (spool unwritable, replay failing, queue
+  filling during the backoff) with a writer-cycle count.
+- The randomized fault tests start with a spool backlog, count writer cycles as
+  a general busy-loop tripwire, and restart in a separate process.
+
 ## [0.2.4] - 2026-12-05
 
 ### Fixed
